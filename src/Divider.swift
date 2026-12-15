@@ -39,6 +39,9 @@ final class Divider: NSObject {
     private var pendingEdge: CGFloat?          // 다음에 쓸 경계 (pendLock)
     private var writing = false                // axQ 가 쓰는 중 (pendLock)
     private var workerLast: CGFloat = .nan     // axQ 전용: 마지막으로 쓴 경계
+    // 끄는 중 알게 된 창의 최소 크기 (pendLock). 음악처럼 최소 높이가 큰 앱은 그보다 더 끌면 창이 화면 밖으로 밀렸다 돌아오고
+    // 바도 창 위로 넘어가며 깜빡였음 → 한 번 걸리면 기억해 두고 바와 경계를 거기서 멈춤
+    private var minA: CGFloat = 0, minB: CGFloat = 0
 
     static let thickness: CGFloat = 26   // 패널 폭 (잡기 쉬운 영역)
     static let minSize: CGFloat = 240    // 창이 이보다 작아지지 않게
@@ -202,6 +205,7 @@ final class Divider: NSObject {
         drag = (a, b, appA, appB, enhA, enhB, start ?? Geo.mouseAX(), p.seam, p.first.frame, p.second.frame)
         lastApplied = p.vertical ? p.first.frame.maxX : p.first.frame.maxY
         axQ.sync { workerLast = lastApplied }
+        pendLock.lock(); minA = 0; minB = 0; pendLock.unlock()
         bar.setState(.dragging)
     }
 
@@ -217,8 +221,9 @@ final class Divider: NSObject {
         // 정수 좌표로: 앞 창의 끝(edge)을 옮기고, 뒤 창은 원래 간격(gap)만큼 떨어뜨림
         let gap = (p.vertical ? d.fb.minX - d.fa.maxX : d.fb.minY - d.fa.maxY).rounded()
         let startEdge = p.vertical ? d.fa.maxX : d.fa.maxY
-        let lo = (p.vertical ? d.fa.minX : d.fa.minY) + Divider.minSize
-        let hi = (p.vertical ? d.fb.maxX : d.fb.maxY) - Divider.minSize - gap
+        pendLock.lock(); let mA = minA, mB = minB; pendLock.unlock()
+        let lo = (p.vertical ? d.fa.minX : d.fa.minY) + max(Divider.minSize, mA)
+        let hi = (p.vertical ? d.fb.maxX : d.fb.maxY) - max(Divider.minSize, mB) - gap
         guard lo < hi else { return }
         let edge = min(max(startEdge + delta, lo), hi).rounded()
         guard edge != lastApplied else { return }
@@ -242,8 +247,14 @@ final class Divider: NSObject {
                 guard let e = self.pendingEdge else { self.writing = false; self.pendLock.unlock(); return }
                 self.pendingEdge = nil
                 self.pendLock.unlock()
-                let real = Divider.apply(edge: e, last: self.workerLast, d: d, vertical: v)
+                let (real, mA, mB) = Divider.apply(edge: e, last: self.workerLast, d: d, vertical: v)
                 self.workerLast = real
+                if mA > 0 || mB > 0 {
+                    self.pendLock.lock()
+                    if mA > 0 { self.minA = max(self.minA, mA) }
+                    if mB > 0 { self.minB = max(self.minB, mB) }
+                    self.pendLock.unlock()
+                }
                 if real != e {                        // 최소 크기 때문에 덜 움직였으면 바도 맞춤
                     DispatchQueue.main.async {
                         guard var q = self.pair, self.drag != nil else { return }
@@ -264,7 +275,7 @@ final class Divider: NSObject {
     private static let checkBelow: CGFloat = 1200   // 이보다 작아진 창만 최소 크기에 걸렸는지 확인
     private static func apply(edge: CGFloat, last: CGFloat,
                               d: (a: AXUIElement, b: AXUIElement, appA: AXUIElement, appB: AXUIElement, enhA: Bool, enhB: Bool,
-                                  startMouse: CGPoint, startSeam: CGFloat, fa: CGRect, fb: CGRect), vertical v: Bool) -> CGFloat {
+                                  startMouse: CGPoint, startSeam: CGFloat, fa: CGRect, fb: CGRect), vertical v: Bool) -> (CGFloat, CGFloat, CGFloat) {
         let gap = (v ? d.fb.minX - d.fa.maxX : d.fb.minY - d.fa.maxY).rounded()
         func len(_ r: CGRect) -> CGFloat { v ? r.width : r.height }
         func sized(_ r: CGRect, _ l: CGFloat) -> CGSize { v ? CGSize(width: l, height: r.height) : CGSize(width: r.width, height: l) }
@@ -274,27 +285,33 @@ final class Divider: NSObject {
         let growA = edge > base
         let la = edge - aStart, lb = bEnd - edge - gap
         // 두 창 동시에
+        // 뒤 창을 줄일 땐 크기를 먼저 쓰고, 작아진 창이면 실제 크기를 다시 읽어서 그 크기로 아래(오른쪽) 끝에 붙임.
+        // 예전엔 최소 크기에 걸려 덜 줄었는데도 원하는 자리로 옮겨서, 창 끝이 화면 밖으로 밀렸다가 다시 돌아왔음
+        var bl: CGFloat?
         let g = DispatchGroup()
         g.enter(); qa.async { AX.setSize(d.a, sized(d.fa, la)); g.leave() }
         g.enter(); qb.async {
-            if growA { AX.setSize(d.b, sized(d.fb, lb)); AX.setPos(d.b, at(d.fb, edge + gap)) }   // 뒤 창 줄임: 크기 먼저
-            else { AX.setPos(d.b, at(d.fb, edge + gap)); AX.setSize(d.b, sized(d.fb, lb)) }      // 뒤 창 커짐: 위치 먼저
+            if growA {
+                AX.setSize(d.b, sized(d.fb, lb))
+                if lb < checkBelow, let r = AX.frame(d.b).map(len), r - lb >= 1 { bl = r }
+                AX.setPos(d.b, at(d.fb, bEnd - (bl ?? lb)))
+            } else { AX.setPos(d.b, at(d.fb, edge + gap)); AX.setSize(d.b, sized(d.fb, lb)) }   // 뒤 창 커짐: 위치 먼저
             g.leave()
         }
         g.wait()
-        // 줄어든 창이 작아졌으면 실제 크기를 다시 읽어서, 최소 크기 때문에 덜 줄어들었으면 다른 창을 거기에 맞춤
-        if growA, lb < checkBelow, let bl = AX.frame(d.b).map(len), abs(bl - lb) >= 1 {
-            AX.setPos(d.b, at(d.fb, bEnd - bl))
+        // 뒤 창이 최소 크기에 걸렸으면 앞 창을 거기에 맞춤
+        if let bl {
             let real = bEnd - bl - gap
             AX.setSize(d.a, sized(d.fa, real - aStart))
-            return real
+            return (real, 0, bl)
         }
-        if !growA, la < checkBelow, let al = AX.frame(d.a).map(len), abs(al - la) >= 1 {
+        // 앞 창이 최소 크기에 걸렸으면 뒤 창을 거기에 맞춤
+        if !growA, la < checkBelow, let al = AX.frame(d.a).map(len), al - la >= 1 {
             let real = aStart + al
             AX.setPos(d.b, at(d.fb, real + gap)); AX.setSize(d.b, sized(d.fb, bEnd - real - gap))
-            return real
+            return (real, al, 0)
         }
-        return edge
+        return (edge, 0, 0)
     }
 
     /// 테스트: 경계를 dx 만큼 끌기
