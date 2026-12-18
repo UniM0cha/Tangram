@@ -1,5 +1,5 @@
 // Tangram — 단축키로 창을 반쪽·1/4·채우기·다른 모니터로, 두 창 사이 중간 바로 크기 조절.
-// 테스트: Tangram --do left|right|up|down|fill|restore|center|prev|next [--app 앱이름]   /  Tangram --pair
+// 테스트: Tangram --do left|right|up|down|fill|restore|center|prev|next [--app 앱이름]   /  Tangram --pair  /  Tangram --drag 60 [--seam 1]
 import AppKit
 import ServiceManagement
 
@@ -173,11 +173,15 @@ if let what = arg("--do") {
 if let dx = arg("--drag").flatMap(Double.init) {
     app.setActivationPolicy(.prohibited)
     Divider.shared.start()
-    Divider.shared.testDrag(CGFloat(dx))
+    Divider.shared.testDrag(CGFloat(dx), seam: arg("--seam").flatMap { Int($0) } ?? 0)
     exit(0)
 }
 if args.contains("--pair") {
-    if let p = Divider.findPair() { print("pair vertical=\(p.vertical) seam=\(p.seam) gap=\(p.gap) span=\(p.span) a=\(p.first.frame) b=\(p.second.frame)") } else { print("no pair") }
+    let seams = Divider.findSeams()
+    if seams.isEmpty { print("no pair") }
+    for (i, p) in seams.enumerated() {
+        print("pair \(i) vertical=\(p.vertical) seam=\(p.seam) gap=\(p.gap) span=\(p.span) a=\(p.firsts.map { Geo.short($0.frame) }) b=\(p.seconds.map { Geo.short($0.frame) })")
+    }
     exit(0)
 }
 Updater.finishIfRelaunched(args)
