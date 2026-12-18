@@ -1,5 +1,5 @@
 // Tangram — 단축키로 창을 반쪽·1/4·채우기·다른 모니터로, 두 창 사이 중간 바로 크기 조절.
-// 테스트: Tangram --do left|right|up|down|fill|restore|center|prev|next [--app 앱이름]   /  Tangram --pair  /  Tangram --drag 60 [--seam 1]
+// 테스트: Tangram --do left|right|up|down|fill|restore|center|prev|next [--app 앱이름]   /  Tangram --pair  /  Tangram --drag 60 [--seam 1]  /  Tangram --cross 80,-60
 import AppKit
 import ServiceManagement
 
@@ -176,9 +176,16 @@ if let dx = arg("--drag").flatMap(Double.init) {
     Divider.shared.testDrag(CGFloat(dx), seam: arg("--seam").flatMap { Int($0) } ?? 0)
     exit(0)
 }
+if let d = arg("--cross")?.split(separator: ",").compactMap({ Double($0) }), d.count == 2 {
+    app.setActivationPolicy(.prohibited)
+    Divider.shared.start()
+    Divider.shared.testCross(CGFloat(d[0]), CGFloat(d[1]))
+    exit(0)
+}
 if args.contains("--pair") {
-    let seams = Divider.findSeams()
+    let (seams, crosses) = Divider.findAll()
     if seams.isEmpty { print("no pair") }
+    for c in crosses { print("cross x=\(c.x) y=\(c.y) gap=\(c.gapX),\(c.gapY) w=\(c.w.map { Geo.short($0.frame) })") }
     for (i, p) in seams.enumerated() {
         print("pair \(i) vertical=\(p.vertical) seam=\(p.seam) gap=\(p.gap) span=\(p.span) a=\(p.firsts.map { Geo.short($0.frame) }) b=\(p.seconds.map { Geo.short($0.frame) })")
     }
