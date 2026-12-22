@@ -12,7 +12,7 @@ import QuartzCore
 final class Divider: NSObject {
     static let shared = Divider()
 
-    struct Win { let pid: pid_t; let frame: CGRect; var z = 0 }
+    struct Win { let pid: pid_t; let wid: CGWindowID; let frame: CGRect; var z = 0 }
     struct Pair {
         var firsts: [Win], seconds: [Win]   // 왼쪽/위 창들, 오른쪽/아래 창들 (경계를 따라 놓인 순서)
         let vertical: Bool            // true: 세로 경계(좌우 배치)
@@ -44,29 +44,33 @@ final class Divider: NSObject {
 
     private var panel: NSPanel!
     private var bar: BarView!
-    private var timer: Timer?
+    /// 바가 실제로 떠 있는 동안(shown == true)에만 가림 여부를 확인하는 짧은 타이머. 유휴 상태에서는 nil로 깨어남 0회 유지.
+    private var shownTimer: Timer?
     private var seams: [Pair] = []   // 지금 화면에 있는 경계 전부
     private var pair: Pair?          // 그중 마우스가 올라간(바를 띄운·끄는) 경계
     private var crosses: [Cross] = []   // 네 창이 만나는 곳 전부
     private var cross: Cross?           // 그중 마우스가 올라간 곳. pair 와 둘 중 하나만 있음
     private var activeHit: CGRect? { cross?.hit ?? pair?.hit }
     private var shown = false
+    private var screenAsleep = false
     private var hoverWork: DispatchWorkItem?
     private var monitors: [Any] = []
 
     // 끄는 중 상태
-    struct Side { let el: AXUIElement; let f: CGRect }   // 끄는 창 하나: AX 창 + 끌기 전 자리
+    struct Side { let el: AXUIElement; let pid: pid_t; let wid: CGWindowID; let f: CGRect }   // 끄는 창 하나: AX 창 + 앱/창 번호 + 끌기 전 자리
     struct Drag {
         let a: [Side], b: [Side]          // 경계 앞쪽(왼쪽/위) 창들, 뒤쪽(오른쪽/아래) 창들
-        let enhanced: [AXUIElement]       // 끄는 동안 AXEnhancedUserInterface 를 꺼 둔 앱
+        let bounds: CGRect                // 화면 표시 영역 (AX 좌표)
+        let pids: Set<pid_t>
         let startMouse: CGPoint
         let startEdge: CGFloat, gap: CGFloat
         let vertical: Bool
     }
     private var drag: Drag?
     struct CrossDrag {                    // 가운데 손잡이를 끄는 중
-        let els: [AXUIElement], f: [CGRect]   // 네 창과 끌기 전 자리 (Cross.w 순서)
-        let enhanced: [AXUIElement]
+        let els: [AXUIElement], pidList: [pid_t], wids: [CGWindowID], f: [CGRect]   // 네 창과 앱/창 번호, 끌기 전 자리 (Cross.w 순서)
+        let bounds: CGRect
+        let pids: Set<pid_t>
         let startMouse: CGPoint, start: CGPoint   // start: 끌기 전 (x, y) 경계
         let gapX: CGFloat, gapY: CGFloat
     }
@@ -79,17 +83,25 @@ final class Divider: NSObject {
     private var xdrag: CrossDrag?
     private var dragging: Bool { drag != nil || xdrag != nil }
     private var lastPoint = CGPoint.zero       // 가운데 손잡이: 마지막으로 넘긴 (x, y) 경계
-    private var pendingPoint: CGPoint?         // 다음에 쓸 (x, y) 경계 (pendLock)
     private var workerPoint = CGPoint.zero     // axQ 전용: 마지막으로 쓴 (x, y) 경계
     private var stops = Stops()                // (pendLock)
     private var lastApplied: CGFloat = .nan
     // 앱 창에 크기를 쓰는 일은 메인 스레드 밖(axQ)에서. 예전엔 마우스가 움직일 때마다 메인에서 크기·위치를 3~4번 쓰고 기다려서
     // (느린 앱은 한 번에 20ms 넘음) 바와 커서까지 같이 버벅였음. 지금: 바는 마우스를 바로 따라가고,
-    // 창은 뒤에서 '마지막 위치만' 따라감 (쓰는 동안 밀린 위치는 건너뜀)
+    // 창은 axQ에서 가장 최신 마우스 위치만 즉시 이어 써서 최소 입력 지연과 최소 외곽 흔들림을 유지한다.
+    // 백그라운드 경계 스캔: 애니메이션 중 메인 스레드 방해와 유휴 CPU 소모를 막는다.
+    private let scanQ = DispatchQueue(label: "tangram.divider.scan", qos: .utility)
+    private var scanInFlight = false           // 메인 스레드 전용
+    private var lastWindowSig: Int = 0         // scanQ 전용: 직전 창 목록 시그니처
+    private var lastMouseScan: CFTimeInterval = 0
+    private var postMoveScanWork: DispatchWorkItem?
     private let axQ = DispatchQueue(label: "tangram.divider", qos: .userInteractive)
+    private var activeEnhanced: [AXUIElement] = []   // axQ 전용: 끄는 동안 꺼 둔 앱
     private let pendLock = NSLock()
-    private var pendingEdge: CGFloat?          // 다음에 쓸 경계 (pendLock)
-    private var writing = false                // axQ 가 쓰는 중 (pendLock)
+    private var dragGen = 0                    // 드래그 세션 번호 (pendLock)
+    private var writingGen = 0                 // axQ에서 실행 중인 세션 번호 (pendLock)
+    private var pendingEdge: (gen: Int, edge: CGFloat)?   // 다음에 쓸 경계 (pendLock)
+    private var pendingPoint: (gen: Int, pt: CGPoint)?    // 다음에 쓸 (x, y) 경계 (pendLock)
     private var workerLast: CGFloat = .nan     // axQ 전용: 마지막으로 쓴 경계
     // 끄는 중 알게 된, 경계가 갈 수 있는 끝 (pendLock). 음악처럼 최소 높이가 큰 앱은 그보다 더 끌면 창이 화면 밖으로 밀렸다 돌아오고
     // 바도 창 위로 넘어가며 깜빡였음 → 어느 창이 최소 크기에 걸리면 그때 경계를 기억해 두고 바와 경계를 거기서 멈춤
@@ -98,6 +110,11 @@ final class Divider: NSObject {
     static let thickness: CGFloat = 26   // 패널 폭 (잡기 쉬운 영역)
     static let crossSize: CGFloat = 56   // 가운데 손잡이 패널 한 변
     static let minSize: CGFloat = 240    // 창이 이보다 작아지지 않게
+
+    deinit {
+        shownTimer?.invalidate()
+        postMoveScanWork?.cancel()
+    }
 
     func start() {
         panel = NSPanel(contentRect: .init(x: 0, y: 0, width: 10, height: 10), styleMask: [.borderless, .nonactivatingPanel],
@@ -111,20 +128,96 @@ final class Divider: NSObject {
         bar.owner = self
         panel.contentView!.addSubview(bar)
 
-        timer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in self?.scan() }
+        // 유휴 0.6초 상시 폴링을 없애고 이벤트 기반(앱 전환·배치 완료·마우스 드래그 종료·마우스 이동)으로만 갱신한다.
+        // 바가 떠 있는 동안에만 shownTimer로 가림 여부를 감시하고 숨기면 즉시 정지해 유휴 깨어남을 0회로 유지한다.
         monitors.append(NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved]) { [weak self] _ in self?.mouseMoved() } as Any)
         monitors.append(NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved]) { [weak self] e in self?.mouseMoved(); return e } as Any)
-        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
+        monitors.append(NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseUp]) { [weak self] _ in
+            guard let self, Prefs.divider, !self.dragging else { return }
+            self.schedulePostMoveScan(delay: 0.08)
+        } as Any)
+        let nc = NSWorkspace.shared.notificationCenter
+        nc.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
             self?.hide(); self?.pair = nil; self?.cross = nil; self?.seams = []; self?.crosses = []
+            self?.scan(force: true)
         }
+        nc.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.scan()
+        }
+        nc.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.screenAsleep = true
+            self?.hide()
+        }
+        nc.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.screenAsleep = false
+            self?.scan(force: true)
+        }
+        Tiler.shared.onIdle = { [weak self] in self?.schedulePostMoveScan() }
+        scan(force: true)
+    }
+
+    private func syncShownTimer() {
+        if shown && !dragging && Prefs.divider && !screenAsleep {
+            guard shownTimer == nil else { return }
+            shownTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.scan() }
+        } else {
+            shownTimer?.invalidate()
+            shownTimer = nil
+        }
+    }
+
+    /// Tiler 창 배치나 수동 창 드래그가 끝난 직후 경계 목록을 1회 갱신한다.
+    func schedulePostMoveScan(delay: Double = 0.05) {
+        guard Prefs.divider, !screenAsleep else { return }
+        postMoveScanWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.postMoveScanWork = nil
+            self?.scan(force: true)
+        }
+        postMoveScanWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     // MARK: 짝 찾기
 
-    func scan() {
-        guard !dragging else { return }
-        guard Prefs.divider, AXIsProcessTrusted() else { seams = []; crosses = []; pair = nil; cross = nil; hide(); return }
-        (seams, crosses) = Divider.findAll()
+    struct ScreenSnap { let frame: CGRect; let visible: CGRect }
+
+    func scan(force: Bool = false) {
+        // 드래그 중·화면 슬립·Tiler 스프링 애니메이션 중에는 스캔을 멈춰 메인 스레드·WindowServer 경합과 전력 소모를 없앤다.
+        guard !dragging, !screenAsleep, !Tiler.shared.isAnimating else { return }
+        guard Prefs.divider, AXIsProcessTrusted() else {
+            seams = []; crosses = []; pair = nil; cross = nil; hide(); syncShownTimer()
+            scanQ.async { [weak self] in self?.lastWindowSig = 0 }
+            return
+        }
+        guard !scanInFlight else { return }
+        // CGWindowListCopyWindowInfo는 메인 스레드에서 호출해 SkyLight CATransaction 락 경합을 원천 차단하고,
+        // 시그니처 비교·O(N²) 경계 계산만 백그라운드 scanQ에서 수행한다.
+        let opts: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+        guard let list = CGWindowListCopyWindowInfo(opts, kCGNullWindowID) as? [[String: Any]] else { return }
+        scanInFlight = true
+        let mouse = Geo.mouseAX()
+        let screens = NSScreen.screens.map { ScreenSnap(frame: Geo.toAX($0.frame), visible: Geo.visible($0)) }
+        scanQ.async { [weak self] in
+            guard let self else { return }
+            let sig = Divider.windowSignature(list)
+            if !force && sig == self.lastWindowSig {
+                DispatchQueue.main.async { self.scanInFlight = false }
+                return
+            }
+            self.lastWindowSig = sig
+            let found = Divider.findAll(from: list, screens: screens, mouse: mouse)
+            DispatchQueue.main.async {
+                self.scanInFlight = false
+                guard !self.dragging, !Tiler.shared.isAnimating, Prefs.divider else { return }
+                self.applyScanned(found.seams, found.crosses)
+            }
+        }
+    }
+
+    private func applyScanned(_ newSeams: [Pair], _ newCrosses: [Cross]) {
+        seams = newSeams
+        crosses = newCrosses
         if let old = cross {
             if let c = crosses.first(where: { $0.same(old) }) { cross = c } else { hide(); cross = nil }
             return
@@ -138,10 +231,35 @@ final class Divider: NSObject {
         } else { hide(); pair = nil }
     }
 
+    private static func windowSignature(_ list: [[String: Any]]) -> Int {
+        let me = getpid()
+        var h = Hasher()
+        for d in list {
+            guard let layer = d[kCGWindowLayer as String] as? Int, layer < 20,
+                  let pid = d[kCGWindowOwnerPID as String] as? pid_t, pid != me,
+                  (d[kCGWindowAlpha as String] as? Double ?? 1) > 0.05,
+                  let bd = d[kCGWindowBounds as String] as? NSDictionary,
+                  let r = CGRect(dictionaryRepresentation: bd), r.width > 1, r.height > 1 else { continue }
+            h.combine(d[kCGWindowNumber as String] as? Int ?? 0)
+            h.combine(layer)
+            h.combine(Int(r.minX.rounded()))
+            h.combine(Int(r.minY.rounded()))
+            h.combine(Int(r.width.rounded()))
+            h.combine(Int(r.height.rounded()))
+        }
+        return h.finalize()
+    }
+
     /// 모든 화면의 경계와 네 창이 만나는 곳. 세로 경계가 먼저 (경계가 만나는 곳에서는 세로 바가 뜸)
     static func findAll() -> (seams: [Pair], crosses: [Cross]) {
         let opts: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
         guard let list = CGWindowListCopyWindowInfo(opts, kCGNullWindowID) as? [[String: Any]] else { return ([], []) }
+        let mouse = Geo.mouseAX()
+        let screens = NSScreen.screens.map { ScreenSnap(frame: Geo.toAX($0.frame), visible: Geo.visible($0)) }
+        return findAll(from: list, screens: screens, mouse: mouse)
+    }
+
+    private static func findAll(from list: [[String: Any]], screens rawScreens: [ScreenSnap], mouse: CGPoint) -> (seams: [Pair], crosses: [Cross]) {
         let me = getpid()
         var wins: [Win] = []      // 짝 후보: 일반 창, 앞 → 뒤 순서
         var cover: [Win] = []     // 가림 검사용: 크기 상관없이 일반·떠 있는 창 전부
@@ -151,20 +269,20 @@ final class Divider: NSObject {
                   (d[kCGWindowAlpha as String] as? Double ?? 1) > 0.05,
                   let bd = d[kCGWindowBounds as String] as? NSDictionary,
                   let r = CGRect(dictionaryRepresentation: bd), r.width > 1, r.height > 1 else { continue }
-            let w = Win(pid: pid, frame: r, z: z)
+            let wid = CGWindowID(d[kCGWindowNumber as String] as? Int ?? 0)
+            let w = Win(pid: pid, wid: wid, frame: r, z: z)
             cover.append(w)
             if layer == 0, r.width >= 160, r.height >= 160 { wins.append(w) }
         }
         var out: [Pair] = [], xs: [Cross] = []
         // 마우스가 있는 화면부터
-        let mouse = Geo.mouseAX()
-        let screens = NSScreen.screens.sorted { a, _ in Geo.toAX(a.frame).contains(mouse) }
+        let screens = rawScreens.sorted { a, _ in a.frame.contains(mouse) }
         for s in screens {
-            let vf = Geo.visible(s)
+            let vf = s.visible
             let on = wins.filter { vf.insetBy(dx: -4, dy: -4).contains(CGPoint(x: $0.frame.midX, y: $0.frame.midY)) }
             guard on.count >= 2 else { continue }
             // 전체 화면·Split View(메뉴 막대까지 덮는 창)에서는 시스템 경계가 따로 있으니 안 띄움
-            let full = Geo.toAX(s.frame)
+            let full = s.frame
             if on[0].frame.height >= full.height - 1 || on[1].frame.height >= full.height - 1 { continue }
             // 나란히 놓인 창: 앞에 있는 어떤 일반 창과도 겹치지 않는 창 (뒤에 깔려 일부만 보이는 창은 뺌)
             let tiles = on.filter { w in !wins.contains { $0.z < w.z && overlaps($0.frame, w.frame) } }.prefix(maxTiles)
@@ -294,7 +412,14 @@ final class Divider: NSObject {
     // MARK: 보이기 / 숨기기
 
     private func mouseMoved() {
-        guard !dragging else { return }
+        guard !dragging, !screenAsleep, Prefs.divider else { return }
+        if !shown {
+            let now = CACurrentMediaTime()
+            if now - lastMouseScan > 0.35 {
+                lastMouseScan = now
+                scan()
+            }
+        }
         let m = Geo.mouseAX()
         let c = crosses.first { $0.hit.contains(m) }
         if shown {
@@ -320,10 +445,20 @@ final class Divider: NSObject {
         } else { hoverWork?.cancel(); hoverWork = nil }
     }
 
+    private func applyPanelFrame(_ r: CGRect) {
+        let target = Geo.toCocoa(r)
+        // 드래그 중에는 크기가 변하지 않으므로 setFrameOrigin으로 불필요한 BarView.layout·NSTrackingArea 재생성을 막는다.
+        if panel.frame.size == target.size {
+            panel.setFrameOrigin(target.origin)
+        } else {
+            panel.setFrame(target, display: true)
+        }
+    }
+
     private func place() {
         if let c = cross {
             let t = Divider.crossSize
-            panel.setFrame(Geo.toCocoa(CGRect(x: c.center.x - t / 2, y: c.center.y - t / 2, width: t, height: t)), display: true)
+            applyPanelFrame(CGRect(x: c.center.x - t / 2, y: c.center.y - t / 2, width: t, height: t))
             bar.cross = true
             return
         }
@@ -332,7 +467,7 @@ final class Divider: NSObject {
         let r = p.vertical
             ? CGRect(x: p.seam - t / 2, y: p.span.lowerBound, width: t, height: p.span.upperBound - p.span.lowerBound)
             : CGRect(x: p.span.lowerBound, y: p.seam - t / 2, width: p.span.upperBound - p.span.lowerBound, height: t)
-        panel.setFrame(Geo.toCocoa(r), display: true)
+        applyPanelFrame(r)
         bar.cross = false; bar.vertical = p.vertical
     }
 
@@ -340,6 +475,7 @@ final class Divider: NSObject {
         guard pair != nil || cross != nil else { return }
         place()
         shown = true
+        syncShownTimer()
         panel.ignoresMouseEvents = false
         panel.orderFrontRegardless()
         bar.setState(.hover)
@@ -349,8 +485,9 @@ final class Divider: NSObject {
 
     func hide() {
         hoverWork?.cancel(); hoverWork = nil
-        guard shown, !dragging else { return }
+        guard shown, !dragging else { syncShownTimer(); return }
         shown = false
+        syncShownTimer()
         panel.ignoresMouseEvents = true
         NSAnimationContext.runAnimationGroup({ ctx in ctx.duration = 0.18; panel.animator().alphaValue = 0 },
                                              completionHandler: { [weak self] in if self?.shown == false { self?.panel.orderOut(nil) } })
@@ -359,25 +496,51 @@ final class Divider: NSObject {
 
     // MARK: 끌기
 
+    /// 여러 창의 AX 요소와 크기 조절 가능 여부를 병렬로 조회해 다중 무거운 앱의 스플릿 바 클릭 지연을 줄인다.
+    private static func resolveSides(_ ws: [Win]) -> [Side]? {
+        if ws.count <= 1 {
+            guard let w = ws.first, let el = AX.window(pid: w.pid, wid: w.wid, matching: w.frame), resizable(el) else {
+                return ws.isEmpty ? [] : nil
+            }
+            return [Side(el: el, pid: w.pid, wid: w.wid, f: w.frame)]
+        }
+        var out = [Side?](repeating: nil, count: ws.count)
+        let lock = NSLock()
+        DispatchQueue.concurrentPerform(iterations: ws.count) { i in
+            let w = ws[i]
+            guard let el = AX.window(pid: w.pid, wid: w.wid, matching: w.frame), resizable(el) else { return }
+            let side = Side(el: el, pid: w.pid, wid: w.wid, f: w.frame)
+            lock.lock(); out[i] = side; lock.unlock()
+        }
+        let resolved = out.compactMap { $0 }
+        return resolved.count == ws.count ? resolved : nil
+    }
+
     func beginDrag(at start: CGPoint? = nil) {
         if let c = cross { beginCross(c, at: start); return }
         guard let p = pair else { NSSound.beep(); return }
-        func sides(_ ws: [Win]) -> [Side]? {
-            var out: [Side] = []
-            for w in ws {
-                guard let el = AX.window(pid: w.pid, matching: w.frame), Divider.resizable(el) else { return nil }
-                out.append(Side(el: el, f: w.frame))
-            }
-            return out
-        }
-        guard let a = sides(p.firsts), let b = sides(p.seconds) else { NSSound.beep(); return }
-        let enhanced = Divider.enhancedOff(Set(p.all.map(\.pid)))
+        // 앞쪽·뒤쪽 창을 한 번의 병렬 배치로 함께 조회한다.
+        guard let allSides = Divider.resolveSides(p.firsts + p.seconds) else { NSSound.beep(); return }
+        let a = Array(allSides.prefix(p.firsts.count))
+        let b = Array(allSides.dropFirst(p.firsts.count))
+        let screen = Geo.screen(for: p.firsts[0].frame)
+        let bounds = Geo.visible(screen)
+        let pids = Set(p.all.map(\.pid))
+        let startEdge = p.edge.rounded()
         // 정수 좌표로: 앞 창들의 끝(edge)을 옮기고, 뒤 창들은 원래 간격(gap)만큼 떨어뜨림
-        drag = Drag(a: a, b: b, enhanced: enhanced, startMouse: start ?? Geo.mouseAX(),
-                    startEdge: p.edge.rounded(), gap: p.gap.rounded(), vertical: p.vertical)
-        lastApplied = p.edge.rounded()
-        axQ.sync { workerLast = lastApplied }
-        pendLock.lock(); loStop = -.infinity; hiStop = .infinity; pendLock.unlock()
+        drag = Drag(a: a, b: b, bounds: bounds, pids: pids, startMouse: start ?? Geo.mouseAX(),
+                    startEdge: startEdge, gap: p.gap.rounded(), vertical: p.vertical)
+        syncShownTimer()
+        lastApplied = startEdge
+        pendLock.lock()
+        dragGen += 1
+        pendingEdge = nil; pendingPoint = nil; loStop = -.infinity; hiStop = .infinity
+        pendLock.unlock()
+        axQ.async { [weak self] in
+            guard let self else { return }
+            self.workerLast = startEdge
+            self.activeEnhanced = Divider.enhancedOff(pids)
+        }
         bar.setState(.dragging)
     }
 
@@ -420,30 +583,42 @@ final class Divider: NSObject {
 
     /// 창에 쓸 경계를 넘김. 쓰는 중이면 마지막 값만 남겨 두고, 끝나면 그걸 씀
     private func submit(_ edge: CGFloat) {
-        pendLock.lock(); pendingEdge = edge
-        let start = !writing; if start { writing = true }
+        guard let d = drag else { return }
+        pendLock.lock()
+        let gen = dragGen
+        pendingEdge = (gen, edge)
+        let start = writingGen != gen
+        if start { writingGen = gen }
         pendLock.unlock()
-        guard start, let d = drag else { return }
+        guard start else { return }
         axQ.async { [weak self] in
             guard let self else { return }
             while true {
                 self.pendLock.lock()
-                guard let e = self.pendingEdge else { self.writing = false; self.pendLock.unlock(); return }
+                guard let item = self.pendingEdge, item.gen == gen else {
+                    if self.writingGen == gen { self.writingGen = 0 }
+                    self.pendLock.unlock()
+                    return
+                }
                 self.pendingEdge = nil
                 self.pendLock.unlock()
+                let e = item.edge
                 let (real, stop) = Divider.apply(edge: e, last: self.workerLast, d: d)
                 self.workerLast = real
                 if let stop {
                     self.pendLock.lock()
-                    switch stop {
-                    case .lo: self.loStop = max(self.loStop, real)
-                    case .hi: self.hiStop = min(self.hiStop, real)
+                    if self.dragGen == gen {
+                        switch stop {
+                        case .lo: self.loStop = max(self.loStop, real)
+                        case .hi: self.hiStop = min(self.hiStop, real)
+                        }
                     }
                     self.pendLock.unlock()
                 }
                 if real != e {                        // 최소 크기 때문에 덜 움직였으면 바도 맞춤
                     DispatchQueue.main.async {
                         guard var q = self.pair, self.drag != nil else { return }
+                        self.lastApplied = real
                         q.seam = real + d.gap / 2; self.pair = q; self.place()
                     }
                 }
@@ -454,52 +629,210 @@ final class Divider: NSObject {
     /// 경계 양쪽 창들에 경계를 씀 (axQ). 돌려주는 값: 실제로 놓인 경계, 최소 크기에 걸렸으면 어느 쪽 끝인지.
     /// 크롬·음악처럼 크기가 바뀔 때 다시 그리는 데 오래 걸리는 앱은, 쓸 때마다 그 앱이 끝낼 때까지 기다려야 해서
     /// 창을 차례로 쓰면 (앞 창 + 뒤 창 + 다시 읽기) 시간이 다 더해져 버벅였음.
-    /// → 창마다 따로 동시에 씀 (wq). 다 쓴 뒤 줄어든 창이 작아졌을 때(1200pt 아래)만 다시 읽어서 최소 크기에 걸렸는지 확인
+    /// → 창마다 따로 동시에 쓰고 (wq), 위치·크기가 모두 변하는 창은 FrameOrder.plan 으로 안전한 병렬/순서 쓰기를 적용한다.
+    ///   줄어든 창이 작아졌을 때(1200pt 아래)는 크기 속성만(AX.size, 1회 IPC) 다시 읽어 최소 크기에 걸렸는지 확인한다.
+    /// 창별로 통과 확인된 최소 안전 크기를 짧게(30초) 캐시한다.
+    /// 이미 줄어들었던 안전 구간을 왕복할 때는 매 프레임 동기 AX.size 재조회를 생략하고 빠른 병렬 쓰기를 사용한다.
+    final class SafeShrinkCache {
+        private struct Entry { var minW: CGFloat?; var minH: CGFloat?; var at: CFTimeInterval }
+        private let lock = NSLock()
+        private let ttl: CFTimeInterval = 30
+        private var entries: [CGWindowID: Entry] = [:]
+
+        func isSafe(wid: CGWindowID, vertical: Bool, length: CGFloat, now: CFTimeInterval = CACurrentMediaTime()) -> Bool {
+            guard wid != 0 else { return false }
+            lock.lock(); defer { lock.unlock() }
+            guard let e = entries[wid], now - e.at < ttl else { return false }
+            guard let known = vertical ? e.minW : e.minH else { return false }
+            return length >= known
+        }
+
+        func recordSuccess(wid: CGWindowID, vertical: Bool, length: CGFloat, now: CFTimeInterval = CACurrentMediaTime()) {
+            guard wid != 0 else { return }
+            lock.lock(); defer { lock.unlock() }
+            if entries.count >= 64, entries[wid] == nil {
+                entries = entries.filter { now - $0.value.at < ttl }
+                if entries.count >= 64 { entries.removeAll() }
+            }
+            var e = entries[wid] ?? Entry(minW: nil, minH: nil, at: now)
+            if now - e.at >= ttl { e = Entry(minW: nil, minH: nil, at: now) }
+            if vertical { e.minW = e.minW.map { min($0, length) } ?? length }
+            else { e.minH = e.minH.map { min($0, length) } ?? length }
+            e.at = now
+            entries[wid] = e
+        }
+
+        func recordStuck(wid: CGWindowID, vertical: Bool, actual: CGFloat, now: CFTimeInterval = CACurrentMediaTime()) {
+            guard wid != 0 else { return }
+            lock.lock(); defer { lock.unlock() }
+            var e = entries[wid] ?? Entry(minW: nil, minH: nil, at: now)
+            let floor = actual + 2
+            if vertical { e.minW = e.minW.map { max($0, floor) } ?? floor }
+            else { e.minH = e.minH.map { max($0, floor) } ?? floor }
+            e.at = now
+            entries[wid] = e
+        }
+    }
+
+    /// 창별 최근 드래그 AX 쓰기 소요 시간을 짧게(30초) 추적한다.
+    /// 무거운 창(IntelliJ·Chrome)과 가벼운 창(Finder·Terminal)을 함께 끌 때,
+    /// 느린 창을 먼저 쓰고 끝난 직후 빠른 창을 써서 두 창이 같은 vsync에 맞물리게 한다.
+    final class PaneTiming {
+        private struct Entry { var est: Double; var at: CFTimeInterval }
+        private let lock = NSLock()
+        private let ttl: CFTimeInterval = 30
+        private var entries: [CGWindowID: Entry] = [:]
+
+        func estimate(wid: CGWindowID, now: CFTimeInterval = CACurrentMediaTime()) -> Double? {
+            guard wid != 0 else { return nil }
+            lock.lock(); defer { lock.unlock() }
+            guard let e = entries[wid], now - e.at < ttl else { return nil }
+            return e.est
+        }
+
+        func record(wid: CGWindowID, seconds: Double, now: CFTimeInterval = CACurrentMediaTime()) {
+            guard wid != 0, seconds.isFinite, seconds > 0 else { return }
+            let s = min(seconds, 0.06)
+            lock.lock(); defer { lock.unlock() }
+            if entries.count >= 64, entries[wid] == nil {
+                entries = entries.filter { now - $0.value.at < ttl }
+                if entries.count >= 64 { entries.removeAll() }
+            }
+            if var e = entries[wid], now - e.at < ttl {
+                let alpha = s > e.est ? 0.40 : 0.15
+                e.est += (s - e.est) * alpha
+                e.at = now
+                entries[wid] = e
+            } else {
+                entries[wid] = Entry(est: s, at: now)
+            }
+        }
+
+        /// 무거운 창(>= 8ms)과 함께 끌 때 확실히 빠른 창(차이 >= 5ms, 40% 이하)만 2차 파동으로 넘긴다.
+        /// 가벼운 창끼리(1~5ms)나 무거운 창끼리는 항상 false로 순수 병렬 실행을 유지한다.
+        static func shouldDeferFastPane(estimate: Double?, maxEstimate: Double) -> Bool {
+            guard let est = estimate, maxEstimate >= 0.008 else { return false }
+            return (maxEstimate - est) >= 0.005 && est <= maxEstimate * 0.40
+        }
+    }
+
     enum Stop { case lo, hi }
     private static let wq = DispatchQueue(label: "tangram.divider.w", qos: .userInteractive, attributes: .concurrent)
+    private static let posQ = DispatchQueue(label: "tangram.divider.pos", qos: .userInteractive, attributes: .concurrent)
+    private static let shrinkCache = SafeShrinkCache()
+    private static let paneTiming = PaneTiming()
     private static let checkBelow: CGFloat = 1200   // 이보다 작아진 창만 최소 크기에 걸렸는지 확인
+
+    private static func paneEstimate(wid: CGWindowID, pid: pid_t, now: CFTimeInterval) -> Double? {
+        paneTiming.estimate(wid: wid, now: now) ?? Tiler.shared.timing(for: pid).currentEstimate
+    }
+
+    private static func setRect(_ el: AXUIElement, from: CGRect, to: CGRect, bounds: CGRect?) {
+        let move = to.origin != from.origin
+        let size = to.size != from.size
+        guard move else {
+            if size { AX.setSize(el, to.size) }
+            return
+        }
+        guard size else { AX.setPos(el, to.origin); return }
+        switch FrameOrder.plan(from: from, to: to, bounds: bounds, allowParallel: true) {
+        case .parallel:
+            let g = DispatchGroup()
+            posQ.async(group: g) { AX.setPos(el, to.origin) }
+            AX.setSize(el, to.size)
+            g.wait()
+        case .moveFirst:
+            AX.setPos(el, to.origin)
+            AX.setSize(el, to.size)
+        case .resizeFirst:
+            AX.setSize(el, to.size)
+            AX.setPos(el, to.origin)
+        case .via(let point):
+            AX.setPos(el, point)
+            AX.setSize(el, to.size)
+            AX.setPos(el, to.origin)
+        }
+    }
+
     private static func apply(edge: CGFloat, last: CGFloat, d: Drag) -> (CGFloat, Stop?) {
         let v = d.vertical, gap = d.gap
-        func len(_ r: CGRect) -> CGFloat { v ? r.width : r.height }
+        func sizeLen(_ s: CGSize) -> CGFloat { v ? s.width : s.height }
         func lo(_ r: CGRect) -> CGFloat { v ? r.minX : r.minY }
         func hi(_ r: CGRect) -> CGFloat { v ? r.maxX : r.maxY }
         func sized(_ r: CGRect, _ l: CGFloat) -> CGSize { v ? CGSize(width: l, height: r.height) : CGSize(width: r.width, height: l) }
         func at(_ r: CGRect, _ o: CGFloat) -> CGPoint { v ? CGPoint(x: o, y: r.minY) : CGPoint(x: r.minX, y: o) }
+        func rectB(_ r: CGRect, edge e: CGFloat) -> CGRect { CGRect(origin: at(r, e + gap), size: sized(r, hi(r) - e - gap)) }
         let base = last.isNaN ? d.startEdge : last
         let growA = edge > base
         // 최소 크기에 걸린 창이 허락하는 경계 (창마다, 안 걸렸으면 nil)
         let lock = NSLock()
         var stuckA = [CGFloat?](repeating: nil, count: d.a.count), stuckB = [CGFloat?](repeating: nil, count: d.b.count)
-        let g = DispatchGroup()
-        for (i, s) in d.a.enumerated() {
-            g.enter(); wq.async {
-                let la = edge - lo(s.f)
-                AX.setSize(s.el, sized(s.f, la))
-                if !growA, la < checkBelow, let al = AX.frame(s.el).map(len), al - la >= 1 { lock.lock(); stuckA[i] = lo(s.f) + al; lock.unlock() }
-                g.leave()
+        let now = CACurrentMediaTime()
+        let estA = d.a.map { paneEstimate(wid: $0.wid, pid: $0.pid, now: now) }
+        let estB = d.b.map { paneEstimate(wid: $0.wid, pid: $0.pid, now: now) }
+        let maxEst = (estA + estB).compactMap { $0 }.max() ?? 0
+        func writeA(_ i: Int, _ s: Side) {
+            let t0 = CACurrentMediaTime()
+            let la = edge - lo(s.f)
+            AX.setSize(s.el, sized(s.f, la))
+            if !growA, la < checkBelow, !shrinkCache.isSafe(wid: s.wid, vertical: v, length: la) {
+                if let al = AX.size(s.el).map(sizeLen) {
+                    if al - la >= 1 {
+                        shrinkCache.recordStuck(wid: s.wid, vertical: v, actual: al)
+                        lock.lock(); stuckA[i] = lo(s.f) + al; lock.unlock()
+                    } else {
+                        shrinkCache.recordSuccess(wid: s.wid, vertical: v, length: la)
+                    }
+                }
             }
+            paneTiming.record(wid: s.wid, seconds: CACurrentMediaTime() - t0)
+        }
+        func writeB(_ i: Int, _ s: Side) {
+            let t0 = CACurrentMediaTime()
+            let lb = hi(s.f) - edge - gap
+            if growA, lb < checkBelow, !shrinkCache.isSafe(wid: s.wid, vertical: v, length: lb) {
+                // 아직 확인되지 않은 작은 구간으로 줄어들 때만 크기를 먼저 쓰고 AX.size로 최소 크기 걸림을 확인한다.
+                var bl: CGFloat?
+                AX.setSize(s.el, sized(s.f, lb))
+                if let r = AX.size(s.el).map(sizeLen) {
+                    if r - lb >= 1 {
+                        bl = r
+                        shrinkCache.recordStuck(wid: s.wid, vertical: v, actual: r)
+                    } else {
+                        shrinkCache.recordSuccess(wid: s.wid, vertical: v, length: lb)
+                    }
+                }
+                AX.setPos(s.el, at(s.f, hi(s.f) - (bl ?? lb)))
+                if let bl { lock.lock(); stuckB[i] = hi(s.f) - bl - gap; lock.unlock() }
+            } else {
+                setRect(s.el, from: rectB(s.f, edge: base), to: rectB(s.f, edge: edge), bounds: d.bounds)
+            }
+            paneTiming.record(wid: s.wid, seconds: CACurrentMediaTime() - t0)
+        }
+        let g = DispatchGroup()
+        var fastA: [(Int, Side)] = [], fastB: [(Int, Side)] = []
+        for (i, s) in d.a.enumerated() {
+            if PaneTiming.shouldDeferFastPane(estimate: estA[i], maxEstimate: maxEst) { fastA.append((i, s)) }
+            else { g.enter(); wq.async { writeA(i, s); g.leave() } }
         }
         for (i, s) in d.b.enumerated() {
-            g.enter(); wq.async {
-                let lb = hi(s.f) - edge - gap
-                if growA {
-                    // 뒤 창을 줄일 땐 크기를 먼저 쓰고, 작아진 창이면 실제 크기를 다시 읽어서 그 크기로 아래(오른쪽) 끝에 붙임.
-                    // 예전엔 최소 크기에 걸려 덜 줄었는데도 원하는 자리로 옮겨서, 창 끝이 화면 밖으로 밀렸다가 다시 돌아왔음
-                    var bl: CGFloat?
-                    AX.setSize(s.el, sized(s.f, lb))
-                    if lb < checkBelow, let r = AX.frame(s.el).map(len), r - lb >= 1 { bl = r }
-                    AX.setPos(s.el, at(s.f, hi(s.f) - (bl ?? lb)))
-                    if let bl { lock.lock(); stuckB[i] = hi(s.f) - bl - gap; lock.unlock() }
-                } else { AX.setPos(s.el, at(s.f, edge + gap)); AX.setSize(s.el, sized(s.f, lb)) }   // 뒤 창 커짐: 위치 먼저
-                g.leave()
-            }
+            if PaneTiming.shouldDeferFastPane(estimate: estB[i], maxEstimate: maxEst) { fastB.append((i, s)) }
+            else { g.enter(); wq.async { writeB(i, s); g.leave() } }
         }
         g.wait()
+        if !fastA.isEmpty || !fastB.isEmpty {
+            for (i, s) in fastA { g.enter(); wq.async { writeA(i, s); g.leave() } }
+            for (i, s) in fastB { g.enter(); wq.async { writeB(i, s); g.leave() } }
+            g.wait()
+        }
         // 뒤 창이 최소 크기에 걸렸으면 나머지 창을 거기에 맞춤 (여럿이 걸렸으면 가장 덜 움직인 곳)
         if let real = stuckB.compactMap({ $0 }).min() {
             for s in d.a { g.enter(); wq.async { AX.setSize(s.el, sized(s.f, real - lo(s.f))); g.leave() } }
             for (i, s) in d.b.enumerated() where stuckB[i] != real {
-                g.enter(); wq.async { AX.setPos(s.el, at(s.f, real + gap)); AX.setSize(s.el, sized(s.f, hi(s.f) - real - gap)); g.leave() }
+                g.enter(); wq.async {
+                    setRect(s.el, from: rectB(s.f, edge: edge), to: rectB(s.f, edge: real), bounds: d.bounds)
+                    g.leave()
+                }
             }
             g.wait()
             return (real, .hi)
@@ -507,7 +840,12 @@ final class Divider: NSObject {
         // 앞 창이 최소 크기에 걸렸으면 나머지 창을 거기에 맞춤
         if let real = stuckA.compactMap({ $0 }).max() {
             for (i, s) in d.a.enumerated() where stuckA[i] != real { g.enter(); wq.async { AX.setSize(s.el, sized(s.f, real - lo(s.f))); g.leave() } }
-            for s in d.b { g.enter(); wq.async { AX.setPos(s.el, at(s.f, real + gap)); AX.setSize(s.el, sized(s.f, hi(s.f) - real - gap)); g.leave() } }
+            for s in d.b {
+                g.enter(); wq.async {
+                    setRect(s.el, from: rectB(s.f, edge: edge), to: rectB(s.f, edge: real), bounds: d.bounds)
+                    g.leave()
+                }
+            }
             g.wait()
             return (real, .lo)
         }
@@ -517,17 +855,26 @@ final class Divider: NSObject {
     // MARK: 가운데 손잡이 끌기 (네 창)
 
     private func beginCross(_ c: Cross, at start: CGPoint?) {
-        var els: [AXUIElement] = []
-        for w in c.w {
-            guard let el = AX.window(pid: w.pid, matching: w.frame), Divider.resizable(el) else { NSSound.beep(); return }
-            els.append(el)
-        }
-        xdrag = CrossDrag(els: els, f: c.w.map(\.frame), enhanced: Divider.enhancedOff(Set(c.w.map(\.pid))),
-                          startMouse: start ?? Geo.mouseAX(), start: CGPoint(x: c.x.rounded(), y: c.y.rounded()),
+        guard let resolved = Divider.resolveSides(c.w) else { NSSound.beep(); return }
+        let els = resolved.map(\.el)
+        let screen = Geo.screen(for: c.w[0].frame)
+        let bounds = Geo.visible(screen)
+        let pids = Set(c.w.map(\.pid))
+        let startPt = CGPoint(x: c.x.rounded(), y: c.y.rounded())
+        xdrag = CrossDrag(els: els, pidList: c.w.map(\.pid), wids: c.w.map(\.wid), f: c.w.map(\.frame), bounds: bounds, pids: pids,
+                          startMouse: start ?? Geo.mouseAX(), start: startPt,
                           gapX: c.gapX.rounded(), gapY: c.gapY.rounded())
-        lastPoint = xdrag!.start
-        axQ.sync { workerPoint = lastPoint }
-        pendLock.lock(); stops = Stops(); pendLock.unlock()
+        syncShownTimer()
+        lastPoint = startPt
+        pendLock.lock()
+        dragGen += 1
+        pendingEdge = nil; pendingPoint = nil; stops = Stops()
+        pendLock.unlock()
+        axQ.async { [weak self] in
+            guard let self else { return }
+            self.workerPoint = startPt
+            self.activeEnhanced = Divider.enhancedOff(pids)
+        }
         bar.setState(.dragging)
     }
 
@@ -550,23 +897,37 @@ final class Divider: NSObject {
 
     /// submit 과 같음: 쓰는 중이면 마지막 값만 남겨 두고, 끝나면 그걸 씀
     private func submitCross(_ pt: CGPoint) {
-        pendLock.lock(); pendingPoint = pt
-        let start = !writing; if start { writing = true }
+        guard let d = xdrag else { return }
+        pendLock.lock()
+        let gen = dragGen
+        pendingPoint = (gen, pt)
+        let start = writingGen != gen
+        if start { writingGen = gen }
         pendLock.unlock()
-        guard start, let d = xdrag else { return }
+        guard start else { return }
         axQ.async { [weak self] in
             guard let self else { return }
             while true {
                 self.pendLock.lock()
-                guard let e = self.pendingPoint else { self.writing = false; self.pendLock.unlock(); return }
+                guard let item = self.pendingPoint, item.gen == gen else {
+                    if self.writingGen == gen { self.writingGen = 0 }
+                    self.pendLock.unlock()
+                    return
+                }
                 self.pendingPoint = nil
                 self.pendLock.unlock()
+                let e = item.pt
                 let (real, stop) = Divider.applyCross(e, last: self.workerPoint, d: d)
                 self.workerPoint = real
-                if let stop { self.pendLock.lock(); self.stops.tighten(stop); self.pendLock.unlock() }
+                if let stop {
+                    self.pendLock.lock()
+                    if self.dragGen == gen { self.stops.tighten(stop) }
+                    self.pendLock.unlock()
+                }
                 if real != e {                        // 최소 크기 때문에 덜 움직였으면 손잡이도 맞춤
                     DispatchQueue.main.async {
                         guard var q = self.cross, self.xdrag != nil else { return }
+                        self.lastPoint = real
                         q.x = real.x; q.y = real.y; self.cross = q; self.place()
                     }
                 }
@@ -585,34 +946,55 @@ final class Divider: NSObject {
         }
         let lock = NSLock()
         var stop = Stops(), stuck = false
-        let g = DispatchGroup()
-        for i in 0..<4 {
-            g.enter(); wq.async {
-                let el = d.els[i], from = target(i, last), r = target(i, e)
-                let shrink = r.width <= from.width && r.height <= from.height, grow = r.width >= from.width && r.height >= from.height
-                if i == 0 { AX.setSize(el, r.size) }                                   // 왼쪽 위 창은 자리가 안 바뀜
-                else if shrink { AX.setSize(el, r.size); AX.setPos(el, r.origin) }     // 줄어듦: 크기 먼저 (먼저 옮기면 화면 밖으로 밀림)
-                else if grow { AX.setPos(el, r.origin); AX.setSize(el, r.size) }       // 커짐: 위치 먼저
-                else { AX.setSize(el, r.size); AX.setPos(el, r.origin); AX.setSize(el, r.size) }
-                // 줄어든 쪽이 작아졌을 때만 다시 읽어서 최소 크기에 걸렸는지 확인
-                let checkW = r.width < from.width && r.width < checkBelow, checkH = r.height < from.height && r.height < checkBelow
-                if checkW || checkH, let a = AX.frame(el) {
-                    let f = d.f[i]
-                    lock.lock()
-                    if checkW, a.width - r.width >= 1 {
+        let now = CACurrentMediaTime()
+        let ests = (0..<4).map { paneEstimate(wid: d.wids[$0], pid: d.pidList[$0], now: now) }
+        let maxEst = ests.compactMap { $0 }.max() ?? 0
+        func writePane(_ i: Int) {
+            let t0 = CACurrentMediaTime()
+            let el = d.els[i], wid = d.wids[i], from = target(i, last), r = target(i, e)
+            if i == 0 { AX.setSize(el, r.size) }   // 왼쪽 위 창은 자리가 안 바뀜
+            else { setRect(el, from: from, to: r, bounds: d.bounds) }
+            // 아직 통과 기록이 없는 작은 구간으로 줄어들 때만 AX.size(1회 IPC)로 최소 크기에 걸렸는지 확인
+            let checkW = r.width < from.width && r.width < checkBelow && !shrinkCache.isSafe(wid: wid, vertical: true, length: r.width)
+            let checkH = r.height < from.height && r.height < checkBelow && !shrinkCache.isSafe(wid: wid, vertical: false, length: r.height)
+            if checkW || checkH, let a = AX.size(el) {
+                let f = d.f[i]
+                if checkW {
+                    if a.width - r.width >= 1 {
+                        shrinkCache.recordStuck(wid: wid, vertical: true, actual: a.width)
+                        lock.lock()
                         stuck = true
                         if i % 2 == 1 { stop.hiX = min(stop.hiX, f.maxX - a.width - d.gapX) } else { stop.loX = max(stop.loX, f.minX + a.width) }
+                        lock.unlock()
+                    } else {
+                        shrinkCache.recordSuccess(wid: wid, vertical: true, length: r.width)
                     }
-                    if checkH, a.height - r.height >= 1 {
+                }
+                if checkH {
+                    if a.height - r.height >= 1 {
+                        shrinkCache.recordStuck(wid: wid, vertical: false, actual: a.height)
+                        lock.lock()
                         stuck = true
                         if i >= 2 { stop.hiY = min(stop.hiY, f.maxY - a.height - d.gapY) } else { stop.loY = max(stop.loY, f.minY + a.height) }
+                        lock.unlock()
+                    } else {
+                        shrinkCache.recordSuccess(wid: wid, vertical: false, length: r.height)
                     }
-                    lock.unlock()
                 }
-                g.leave()
             }
+            paneTiming.record(wid: wid, seconds: CACurrentMediaTime() - t0)
+        }
+        let g = DispatchGroup()
+        var fastPanes: [Int] = []
+        for i in 0..<4 {
+            if PaneTiming.shouldDeferFastPane(estimate: ests[i], maxEstimate: maxEst) { fastPanes.append(i) }
+            else { g.enter(); wq.async { writePane(i); g.leave() } }
         }
         g.wait()
+        if !fastPanes.isEmpty {
+            for i in fastPanes { g.enter(); wq.async { writePane(i); g.leave() } }
+            g.wait()
+        }
         guard stuck else { return (e, nil) }
         // 어느 창이 최소 크기에 걸림: 네 창을 그 창이 허락하는 자리에 다시 맞춤
         let real = stop.clamp(e)
@@ -642,6 +1024,7 @@ final class Divider: NSObject {
         axQ.sync {}
         drag.map { d in print("a \(d.a.map { Geo.short(AX.frame($0.el) ?? .zero) })  b \(d.b.map { Geo.short(AX.frame($0.el) ?? .zero) })") }
         endDrag()
+        axQ.sync {}
     }
 
     /// 테스트: 네 창이 만나는 가운데를 (dx, dy) 만큼 끌기
@@ -657,23 +1040,49 @@ final class Divider: NSObject {
         axQ.sync {}
         xdrag.map { d in print("cross \(d.els.map { Geo.short(AX.frame($0) ?? .zero) })") }
         endDrag()
+        axQ.sync {}
     }
 
     func endDrag() {
         guard dragging else { return }
-        axQ.sync {}                                   // 뒤에서 쓰던 마지막 위치까지 다 쓴 뒤에 끝냄
-        workerLast = .nan
-        for app in (drag?.enhanced ?? []) + (xdrag?.enhanced ?? []) { AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue) }
         drag = nil; xdrag = nil
         bar.setState(.hover)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+        // 메인 스레드를 막지 않고 뒤에서 쓰던 마지막 위치가 끝난 뒤 AXEnhancedUserInterface 복구 + 경계 재탐색
+        axQ.async { [weak self] in
             guard let self else { return }
-            let (oldP, oldC) = (self.pair, self.cross)
-            (self.seams, self.crosses) = Divider.findAll()
-            // 끌던 경계(손잡이)가 옮겨진 자리에 그대로 있으면 이어서 잡고, 없으면 숨김
-            self.pair = oldP.flatMap { o in self.seams.first { $0.vertical == o.vertical && abs($0.seam - o.seam) < 3 && $0.span.overlaps(o.span) } }
-            self.cross = oldC.flatMap { o in self.crosses.first { abs($0.x - o.x) < 3 && abs($0.y - o.y) < 3 } }
-            if let h = self.activeHit { self.place(); if !h.insetBy(dx: -14, dy: -14).contains(Geo.mouseAX()) { self.hide() } } else { self.hide() }
+            self.workerLast = .nan
+            for app in self.activeEnhanced {
+                AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+            }
+            self.activeEnhanced = []
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+                guard let self, !self.dragging else { return }
+                let (oldP, oldC) = (self.pair, self.cross)
+                // CGWindowListCopyWindowInfo 스냅샷만 메인에서 뜨고 O(N²) 경계 계산은 백그라운드 scanQ에서 수행한다.
+                let opts: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+                guard let list = CGWindowListCopyWindowInfo(opts, kCGNullWindowID) as? [[String: Any]] else { return }
+                let mouse = Geo.mouseAX()
+                let screens = NSScreen.screens.map { ScreenSnap(frame: Geo.toAX($0.frame), visible: Geo.visible($0)) }
+                self.scanQ.async { [weak self] in
+                    guard let self else { return }
+                    self.lastWindowSig = Divider.windowSignature(list)
+                    let found = Divider.findAll(from: list, screens: screens, mouse: mouse)
+                    DispatchQueue.main.async {
+                        guard !self.dragging else { return }
+                        self.seams = found.seams
+                        self.crosses = found.crosses
+                        // 끌던 경계(손잡이)가 옮겨진 자리에 그대로 있으면 이어서 잡고, 없으면 숨김
+                        self.pair = oldP.flatMap { o in self.seams.first { $0.vertical == o.vertical && abs($0.seam - o.seam) < 3 && $0.span.overlaps(o.span) } }
+                        self.cross = oldC.flatMap { o in self.crosses.first { abs($0.x - o.x) < 3 && abs($0.y - o.y) < 3 } }
+                        if let h = self.activeHit {
+                            self.place()
+                            if !h.insetBy(dx: -14, dy: -14).contains(Geo.mouseAX()) { self.hide() } else { self.syncShownTimer() }
+                        } else {
+                            self.hide()
+                        }
+                    }
+                }
+            }
         }
     }
 }
