@@ -20,6 +20,10 @@ func run(_ a: Action) {
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var item: NSStatusItem!
+    private lazy var normalIcon: NSImage = tangramIcon()
+    private lazy var warnIcon: NSImage? = NSImage(systemSymbolName: "exclamationmark.triangle", accessibilityDescription: "Tangram")
+    private var lastWarn: Bool?
+    private var trustTimer: Timer?
     lazy var settings: SettingsWindow = {
         let s = SettingsWindow()
         s.onShortcutsChanged = { HotKeys.registerAll(run) }
@@ -28,24 +32,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationDidFinishLaunching(_ n: Notification) {
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        item.button?.image = tangramIcon()
+        item.button?.image = normalIcon
         let menu = NSMenu(); menu.delegate = self; item.menu = menu
         HotKeys.registerAll(run)
         Divider.shared.start()
         watchRivals()
         Updater.shared.start()
         Tiler.shared.startDragRestore()
-        // 권한을 켜면 아이콘 경고가 사라지게 가끔 확인
-        Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in self?.updateIcon() }
         if !AXIsProcessTrusted() {
-            // 처음 실행: 권한 목록에 Tangram 을 올리고 설정 창을 띄움
+            // 처음 실행: 권한 목록에 Tangram 을 올리고 설정 창을 띄움. 권한이 켜질 때까지만 3초마다 확인한다.
             AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
             settings.show()
+            ensureTrustTimer()
         }
         if Prefs.store.object(forKey: "loginSet") == nil {   // 처음 한 번은 로그인 시 실행 켜 둠
             Prefs.store.set(true, forKey: "loginSet")
             try? SMAppService.mainApp.register()
         }
+    }
+
+    private func ensureTrustTimer() {
+        guard trustTimer == nil else { return }
+        trustTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in self?.updateIcon() }
     }
 
     // 같은 단축키를 쥐는 창 관리 앱이 켜져 있으면 키가 Tangram 까지 안 옴 → 알려 주고 종료 버튼 제공
@@ -69,14 +77,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateIcon()
     }
     func updateIcon() {
-        let warn = !runningRivals.isEmpty || !AXIsProcessTrusted()
-        item.button?.image = warn ? NSImage(systemSymbolName: "exclamationmark.triangle", accessibilityDescription: "Tangram") : tangramIcon()
+        let trusted = AXIsProcessTrusted()
+        if trusted {
+            trustTimer?.invalidate()
+            trustTimer = nil
+        } else {
+            ensureTrustTimer()
+        }
+        let warn = !runningRivals.isEmpty || !trusted
+        guard warn != lastWarn else { return }
+        lastWarn = warn
+        item.button?.image = warn ? warnIcon : normalIcon
     }
     @objc func quitRivals() { runningRivals.forEach { $0.terminate() } }
 
     func applicationShouldHandleReopen(_ s: NSApplication, hasVisibleWindows: Bool) -> Bool { settings.show(); return false }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
+        updateIcon()
         menu.removeAllItems()
         let head = NSMenuItem(title: AXIsProcessTrusted() ? "Tangram" : "Tangram — 손쉬운 사용 권한 필요", action: nil, keyEquivalent: "")
         menu.addItem(head)
@@ -144,7 +162,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Tracer.enabled.toggle()
         if Tracer.enabled { Tracer.append("## 기록 시작 \(Date()) Tangram \(Updater.shared.current)\n") }
     }
-    @objc func toggleDivider() { Prefs.divider.toggle(); Divider.shared.scan() }
+    @objc func toggleDivider() { Prefs.divider.toggle(); Divider.shared.scan(force: true) }
     @objc func openSettings() { settings.show() }
 }
 

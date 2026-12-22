@@ -5,9 +5,10 @@ import QuartzCore
 
 final class Tracer {
     static let shared = Tracer()
+    private static var _enabled: Bool = Prefs.store.bool(forKey: "trace")
     static var enabled: Bool {
-        get { Prefs.store.bool(forKey: "trace") }
-        set { Prefs.store.set(newValue, forKey: "trace") }
+        get { _enabled }
+        set { _enabled = newValue; Prefs.store.set(newValue, forKey: "trace") }
     }
     static let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Tangram-trace.log")
     private var timer: Timer?

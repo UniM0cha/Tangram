@@ -86,32 +86,39 @@ enum Prefs {
 
     /// 직접 옮길 때 스프링 duration(ms). 기본 240 = macOS 기본 타일링과 가장 비슷
     static let defaultMs: Double = 240
+    // 120Hz 마우스 이벤트·단축키 핫패스에서 매번 UserDefaults를 두드리지 않도록 인메모리 캐시를 둔다.
+    private static var _animMs: Double = {
+        // 0.2.0 부터 스프링 곡선으로 바뀌어서, 예전 값(이징 곡선 기준)은 한 번 기본값으로 맞춤
+        if store.integer(forKey: "curve") < 2 { store.set(defaultMs, forKey: "animMs"); store.set(2, forKey: "curve") }
+        return store.object(forKey: "animMs") as? Double ?? defaultMs
+    }()
+    private static var _bounce: Double = store.object(forKey: "bounce") as? Double ?? 0
+    private static var _liveMove: Bool = store.object(forKey: "liveMove") as? Bool ?? true
+    private static var _restoreOnDrag: Bool = store.object(forKey: "restoreOnDrag") as? Bool ?? true
+    private static var _divider: Bool = store.object(forKey: "divider") as? Bool ?? true
+
     static var animMs: Double {
-        get {
-            // 0.2.0 부터 스프링 곡선으로 바뀌어서, 예전 값(이징 곡선 기준)은 한 번 기본값으로 맞춤
-            if store.integer(forKey: "curve") < 2 { store.set(defaultMs, forKey: "animMs"); store.set(2, forKey: "curve") }
-            return store.object(forKey: "animMs") as? Double ?? defaultMs
-        }
-        set { store.set(newValue, forKey: "animMs") }
+        get { _animMs }
+        set { _animMs = newValue; store.set(newValue, forKey: "animMs") }
     }
     /// 스프링 탄성 (-0.3 ~ 0.3). 0 = 튕김 없음(기본 타일링과 같음), + 는 살짝 튕김, - 는 더 무르게 멈춤
     static var bounce: Double {
-        get { store.object(forKey: "bounce") as? Double ?? 0 }
-        set { store.set(newValue, forKey: "bounce") }
+        get { _bounce }
+        set { _bounce = newValue; store.set(newValue, forKey: "bounce") }
     }
     /// 직접 옮길 때: true(기본) = 창 자체를 실시간으로 미끄러뜨림, false = 파란 테두리만 미끄러진 뒤 한 번에 옮김
     static var liveMove: Bool {
-        get { store.object(forKey: "liveMove") as? Bool ?? true }
-        set { store.set(newValue, forKey: "liveMove") }
+        get { _liveMove }
+        set { _liveMove = newValue; store.set(newValue, forKey: "liveMove") }
     }
     /// Tangram 으로 배치한 창을 끌어서 옮기면 배치 전 크기로 돌아감
     static var restoreOnDrag: Bool {
-        get { store.object(forKey: "restoreOnDrag") as? Bool ?? true }
-        set { store.set(newValue, forKey: "restoreOnDrag") }
+        get { _restoreOnDrag }
+        set { _restoreOnDrag = newValue; store.set(newValue, forKey: "restoreOnDrag") }
     }
     static var divider: Bool {
-        get { store.object(forKey: "divider") as? Bool ?? true }
-        set { store.set(newValue, forKey: "divider") }
+        get { _divider }
+        set { _divider = newValue; store.set(newValue, forKey: "divider") }
     }
 
     /// 없으면 기본값, 지운 단축키는 key = -1 로 저장
