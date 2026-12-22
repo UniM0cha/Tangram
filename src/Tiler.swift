@@ -12,11 +12,13 @@ func dlog(_ s: @autoclosure () -> String) { if debug { print(s()) } }
 final class Tiler {
     static let shared = Tiler()
     var testApp: String? = nil
+    /// 진행 중인 창 애니메이션이 모두 끝났을 때 알림 (중간 바 재탐색 등 외부 연동용)
+    var onIdle: (() -> Void)?
 
     // 연달아 누를 때: 스프링으로 움직이는 도중엔 창 위치가 중간값이라, 0.6초 안의 마지막 목표를 현재 위치로 봄
-    private var recent: [(win: AXUIElement, target: CGRect, at: Date)] = []
-    // 되돌리기용: 처음 배치하기 전 크기
-    fileprivate var saved: [(win: AXUIElement, frame: CGRect, tiled: CGRect)] = []
+    private var recent: [(win: AXUIElement, wid: CGWindowID?, target: CGRect, at: Date)] = []
+    // 되돌리기용: 처음 배치하기 전 크기 (+ wid 캐시로 클릭 시 AX.windowNumber 조회 생략)
+    fileprivate var saved: [(win: AXUIElement, wid: CGWindowID?, frame: CGRect, tiled: CGRect)] = []
     /// 끌면서 원래 크기로 돌리는 중인 창 (손 뗄 때 크기 확인용)
     fileprivate var dragWriter: DragWriter?
     fileprivate var lastDragCheck: CFTimeInterval = 0
@@ -24,38 +26,49 @@ final class Tiler {
     fileprivate var restoreTarget: (win: AXUIElement, wid: CGWindowID, size: CGSize)?
     fileprivate var dragCandidate: (win: AXUIElement, wid: CGWindowID, start: CGRect, original: CGRect)?
     private let outline = Outline()
-    // 창마다 마지막 동작 번호. 늦게 도착한 확인·보정·재시도가 더 새 동작을 덮어쓰지 않게 함
+
+    // 창마다 마지막 동작 번호. 늦게 도착한 확인·보정·재시도가 더 새 동작을 덮어쓰지 않게 함 (백그라운드 큐에서도 안전하게 확인)
+    private let seqLock = NSLock()
     private var seq = 0
     private var latest: [(win: AXUIElement, seq: Int)] = []
     private func newToken(_ w: AXUIElement) -> Int {
+        seqLock.lock(); defer { seqLock.unlock() }
         seq += 1
         latest.removeAll { CFEqual($0.win, w) }
         latest.append((w, seq))
         if latest.count > 60 { latest.removeFirst() }
         return seq
     }
-    private func isCurrent(_ w: AXUIElement, _ token: Int) -> Bool { latest.last { CFEqual($0.win, w) }?.seq == token }
-
-    private func recentTarget(_ w: AXUIElement) -> CGRect? {
-        recent.removeAll { Date().timeIntervalSince($0.at) > 0.6 }
-        return recent.last { CFEqual($0.win, w) }?.target
+    private func isCurrent(_ w: AXUIElement, _ token: Int) -> Bool {
+        seqLock.lock(); defer { seqLock.unlock() }
+        return latest.last { CFEqual($0.win, w) }?.seq == token
     }
-    private func current(_ w: AXUIElement) -> CGRect? { recentTarget(w) ?? AX.frame(w) }
+
+    private func recentEntry(_ w: AXUIElement) -> (win: AXUIElement, wid: CGWindowID?, target: CGRect, at: Date)? {
+        recent.removeAll { Date().timeIntervalSince($0.at) > 0.6 }
+        return recent.last { CFEqual($0.win, w) }
+    }
+    private func recentTarget(_ w: AXUIElement) -> CGRect? { recentEntry(w)?.target }
+    private func current(_ t: AX.Target) -> CGRect? { recentTarget(t.win) ?? t.frame ?? AX.frame(t.win) }
     private func savedIndex(_ w: AXUIElement) -> Int? { saved.lastIndex { CFEqual($0.win, w) } }
     /// 배치 전 크기 기억. 이미 우리가 배치해 둔 자리에서 또 옮기는 거면 처음 크기를 그대로 둠
-    private func remember(_ w: AXUIElement, from: CGRect, to: CGRect) {
+    private func remember(_ w: AXUIElement, wid: CGWindowID?, from: CGRect, to: CGRect) {
         if let i = savedIndex(w) {
-            if Geo.same(saved[i].tiled, from, tol: 24) { saved[i].tiled = to; return }
+            if Geo.same(saved[i].tiled, from, tol: 24) {
+                saved[i].tiled = to
+                if saved[i].wid == nil { saved[i].wid = wid }
+                return
+            }
             saved.remove(at: i)
         }
-        saved.append((w, from, to))
+        saved.append((w, wid, from, to))
         if saved.count > 60 { saved.removeFirst() }
     }
 
     // MARK: 동작
 
     func snap(_ dir: Dir) {
-        guard let t = AX.focused(testApp: testApp), let cur = current(t.win) else { return }
+        guard let t = AX.focused(testApp: testApp), let cur = current(t) else { return }
         let vf = Geo.visible(Geo.screen(for: cur))
         let T: CGFloat = 24
         func near(_ a: CGFloat, _ b: CGFloat) -> Bool { abs(a - b) <= T }
@@ -95,20 +108,20 @@ final class Tiler {
     }
 
     func fill() {
-        guard let t = AX.focused(testApp: testApp), let cur = current(t.win) else { return }
+        guard let t = AX.focused(testApp: testApp), let cur = current(t) else { return }
         let vf = Geo.visible(Geo.screen(for: cur))
         go(t, from: cur, to: vf.integral)
     }
 
     func center() {
-        guard let t = AX.focused(testApp: testApp), let cur = current(t.win) else { return }
+        guard let t = AX.focused(testApp: testApp), let cur = current(t) else { return }
         let vf = Geo.visible(Geo.screen(for: cur))
         let w = min(cur.width, vf.width), h = min(cur.height, vf.height)
         go(t, from: cur, to: CGRect(x: vf.midX - w / 2, y: vf.midY - h / 2, width: w, height: h).integral)
     }
 
     func restore() {
-        guard let t = AX.focused(testApp: testApp), let cur = current(t.win) else { return }
+        guard let t = AX.focused(testApp: testApp), let cur = current(t) else { return }
         guard let i = savedIndex(t.win) else { return }   // Tangram 이 옮긴 적 없는 창은 그대로
         let back = saved[i].frame
         saved.remove(at: i)
@@ -117,7 +130,7 @@ final class Tiler {
 
     /// 옆 모니터로 (delta -1 왼쪽, +1 오른쪽). 화면 안에서의 상대 위치·비율을 유지. 끝에서는 반대쪽 끝으로 돌아감
     func moveDisplay(_ delta: Int) {
-        guard let t = AX.focused(testApp: testApp), let cur = current(t.win) else { return }
+        guard let t = AX.focused(testApp: testApp), let cur = current(t) else { return }
         let screens = NSScreen.screens.sorted { $0.frame.minX < $1.frame.minX }
         let now = Geo.screen(for: cur)
         // 끝 화면에서 바깥쪽으로 누르면 반대쪽 끝 화면으로 (돌아가며 이동)
@@ -133,81 +146,212 @@ final class Tiler {
 
     // MARK: 실행
 
+    /// 창별로 독립된 진행 중 애니메이션 상태. 여러 창을 연달아 배치해도 서로 끊지 않고 동시에 미끄러진다.
+    private final class ActiveMotion {
+        let win: AXUIElement
+        var wid: CGWindowID?
+        let pid: pid_t
+        var token: Int
+        let motion: SpringMotion
+        var writer: AXWriter
+        var history: Retarget
+
+        init(win: AXUIElement, wid: CGWindowID?, pid: pid_t, token: Int, motion: SpringMotion, writer: AXWriter, history: Retarget) {
+            self.win = win; self.wid = wid; self.pid = pid; self.token = token
+            self.motion = motion; self.writer = writer; self.history = history
+        }
+    }
+
+    private var activeMotions: [ActiveMotion] = []
+    private let timingCache = WriteTimingCache(capacity: 64)
+    /// 크기 단독 리사이즈(Left→Fill·1/4·끌기 복원 등) 전용 쓰기 시간 캐시.
+    /// 위치+크기 동시 쓰기(timingCache)와 분리해 빠른 단독 setSize가 무거운 dual 쓰기 추정치를 낮추지 않게 한다.
+    private let sizeTimingCache = WriteTimingCache(capacity: 64)
+    private let bundleLock = NSLock()
+    private var bundleIDs: [pid_t: String] = [:]
+    private var termObserver: NSObjectProtocol?
+
+    var isAnimating: Bool { !activeMotions.isEmpty }
+
+    private func activeMotion(for w: AXUIElement) -> ActiveMotion? {
+        activeMotions.last { CFEqual($0.win, w) }
+    }
+
+    private func timingKey(for pid: pid_t) -> String {
+        bundleLock.lock()
+        if let cached = bundleIDs[pid] {
+            bundleLock.unlock()
+            return cached
+        }
+        bundleLock.unlock()
+
+        let key = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? "pid:\(pid)"
+        bundleLock.lock()
+        if bundleIDs.count >= 64 {
+            bundleIDs = bundleIDs.filter { k, _ in kill(k, 0) == 0 || errno != ESRCH }
+            if bundleIDs.count >= 64 { bundleIDs.removeAll() }
+        }
+        bundleIDs[pid] = key
+        bundleLock.unlock()
+        return key
+    }
+
+    func timing(for pid: pid_t) -> WriteTiming {
+        timingCache.timing(forKey: timingKey(for: pid))
+    }
+
+    func sizeTiming(for pid: pid_t) -> WriteTiming {
+        sizeTimingCache.timing(forKey: timingKey(for: pid))
+    }
+
+    /// 종료된 앱의 PID 캐시를 즉시 비워 OS가 같은 PID를 재사용할 때 번들 ID가 섞이지 않게 한다.
+    private func observeAppTermination() {
+        guard termObserver == nil else { return }
+        termObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: nil
+        ) { [weak self] n in
+            guard let self, let ra = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+            self.bundleLock.lock()
+            self.bundleIDs.removeValue(forKey: ra.processIdentifier)
+            self.bundleLock.unlock()
+        }
+    }
+
+    /// 연속 입력 중에는 진행 중인 애니메이션의 최신 목표 프레임을 우선 사용해
+    /// 아직 WindowServer에 반영되기 직전인 이전 프레임으로 1프레임 되돌아가는 역점프를 막는다.
+    private func liveFrame(_ t: AX.Target, fallback from: CGRect, recentHit: (win: AXUIElement, wid: CGWindowID?, target: CGRect, at: Date)?) -> (frame: CGRect, wid: CGWindowID?) {
+        let active = activeMotion(for: t.win)
+        let cachedWID = active?.wid ?? recentHit?.wid ?? AX.windowNumber(t.win)
+        if recentHit == nil && active == nil {
+            return (from, cachedWID)
+        }
+        if let last = active?.history.lastRect {
+            return (SpringMotion.pixelAlign(last), cachedWID)
+        }
+        if let wid = cachedWID, let ws = WS.frame(wid) {
+            return (ws, wid)
+        }
+        return (t.frame ?? AX.frame(t.win) ?? from, cachedWID)
+    }
+
     @discardableResult
     private func go(_ t: AX.Target, from: CGRect, to: CGRect, remember rem: Bool = true) -> Int? {
         if Geo.same(from, to, tol: 2) { return nil }
-        if rem { remember(t.win, from: from, to: to) }
-        else if let i = savedIndex(t.win) { saved[i].tiled = to }   // 모니터 이동 등: 기억한 원래 크기는 두고 배치 자리만 갱신
-        recent.append((t.win, to, Date()))
+        let prevRecent = recentEntry(t.win)
+        let (actual, wid) = liveFrame(t, fallback: from, recentHit: prevRecent)
+        if rem { remember(t.win, wid: wid, from: from, to: to) }
+        else if let i = savedIndex(t.win) {
+            saved[i].tiled = to
+            if saved[i].wid == nil { saved[i].wid = wid }
+        }
+        recent.append((t.win, wid, to, Date()))
         let token = newToken(t.win)
         if Tracer.enabled {
-            let actual = AX.frame(t.win) ?? from
             let appName = NSRunningApplication(processIdentifier: t.pid)?.localizedName ?? "?"
-            Tracer.shared.record(wid: WS.windowID(pid: t.pid, frame: actual), label: "\(appName) \(Prefs.liveMove ? "live" : "outline")", to: to)
+            let traceWID = wid ?? WS.windowID(pid: t.pid, frame: actual)
+            Tracer.shared.record(wid: traceWID, label: "\(appName) \(Prefs.liveMove ? "live" : "outline")", to: to)
         }
-        animateMove(t, to: to, token: token)
+        animateMove(t, from: actual, to: to, wid: wid, token: token)
         return token
     }
 
-    private func animateMove(_ t: AX.Target, to: CGRect, token: Int) {
+    private func animateMove(_ t: AX.Target, from: CGRect, to: CGRect, wid: CGWindowID?, token: Int) {
         dlog("direct move to \(to)")
         let ms = Prefs.animMs
-        guard ms > 0, let from = AX.frame(t.win) else { place(t, to, token: token); return }
-        if Prefs.liveMove { live(t, from: from, to: to, token: token); return }
+        guard ms > 0 else { place(t, to, token: token); return }
+        if Prefs.liveMove { live(t, from: from, to: to, wid: wid, token: token); return }
         outline.slide(from: from, to: to) { [self] in
             if isCurrent(t.win, token) { place(t, to, token: token) }
         }
     }
 
-    // 실시간 이동: 같은 스프링 곡선으로 매 프레임 창 위치·크기를 바꿈. 부드러움은 그 앱이 얼마나 빨리 다시 그리는지에 달림
-    private let liveMotion = SpringMotion()
+    private func live(_ t: AX.Target, from: CGRect, to: CGRect, wid: CGWindowID?, token: Int) {
+        AX.setTimeout(t.win, AX.liveTimeout)
+        AX.setTimeout(t.app, AX.lookupTimeout)
 
-    // 크롬·일렉트론은 AXEnhancedUserInterface 가 켜져 있으면 창 이동이 느려져서 움직이는 동안 끔.
-    // 빠르게 연달아 누르면 앞 움직임의 마무리가 뒤 움직임 도중에 다시 켜 버려서, 앱마다 몇 개가 진행 중인지 세고 마지막이 끝날 때만 되돌림
-    private var enhanced: [pid_t: (count: Int, wasOn: Bool)] = [:]
-    private func enhancedOff(_ t: AX.Target) {
-        if var e = enhanced[t.pid] { e.count += 1; enhanced[t.pid] = e; return }
-        let on = AX.attr(t.app, "AXEnhancedUserInterface") as? Bool ?? false
-        if on { AXUIElementSetAttributeValue(t.app, "AXEnhancedUserInterface" as CFString, kCFBooleanFalse) }
-        enhanced[t.pid] = (1, on)
-    }
-    private func enhancedRestore(_ t: AX.Target) {
-        guard var e = enhanced[t.pid] else { return }
-        e.count -= 1
-        if e.count > 0 { enhanced[t.pid] = e; return }
-        enhanced[t.pid] = nil
-        if e.wasOn { AXUIElementSetAttributeValue(t.app, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue) }
-    }
-    private func live(_ t: AX.Target, from: CGRect, to: CGRect, token: Int) {
         let resize = !(abs(from.width - to.width) < 1 && abs(from.height - to.height) < 1)
-        enhancedOff(t)
-        let writer = AXWriter(win: t.win, from: from, resize: resize)
+        let screen = Geo.screen(for: from)
+        let bounds = screen == Geo.screen(for: to) ? Geo.visible(screen) : nil
+        let alignWrites = bounds != nil && resize && from.origin != to.origin
+        let paceWrites = resize
+        let timing = alignWrites ? self.timing(for: t.pid) : self.sizeTiming(for: t.pid)
+
+        let existing = activeMotion(for: t.win)
+        let inheritedVelocity = existing?.history.edgeVelocity() ?? .zero
+        // 같은 창에 새 목표가 들어오면 이전 writer의 미전송 프레임만 취소해 큐 정체를 막는다.
+        existing?.writer.cancel()
+
+        // AXEnhancedUserInterface 해제를 해당 PID 시리얼 큐에 먼저 쌓아 두어,
+        // 이전 동작의 done 콜백이 release를 쌓더라도 중간에 다시 켜지지 않게 한다.
+        AXWriter.acquireEnhancedOff(pid: t.pid, app: t.app)
+
+        let spec = SpringMotion.currentSpec()
+        let rectSpring = RectSpring(from: from, to: to, velocity: inheritedVelocity, spring: spec.spring, duration: spec.duration, end: spec.end, bounds: bounds)
+
+        let writer = AXWriter(pid: t.pid, win: t.win, from: from, resize: resize, bounds: bounds, alignWrites: alignWrites)
         let tr = Tracer.session("배치 \(NSRunningApplication(processIdentifier: t.pid)?.localizedName ?? "?") \(Geo.short(from)) → \(Geo.short(to))")
         writer.trace = tr
-        liveMotion.run(step: { [self] p in
+        writer.timing = timing
+
+        var freshHistory = Retarget()
+        freshHistory.record(from, at: 0)
+
+        let entry: ActiveMotion
+        if let existing {
+            existing.wid = wid ?? existing.wid
+            existing.token = token
+            existing.writer = writer
+            existing.history = freshHistory
+            entry = existing
+        } else {
+            entry = ActiveMotion(win: t.win, wid: wid, pid: t.pid, token: token, motion: SpringMotion(), writer: writer, history: freshHistory)
+            activeMotions.append(entry)
+        }
+
+        let motion = entry.motion
+        motion.run(screen: screen, alignWrites: alignWrites, paceWrites: paceWrites, timing: timing, isBusy: { writer.isBusy }, step: { [self] p in
             guard isCurrent(t.win, token) else { return }
-            let r = SpringMotion.lerpPixel(from, to, p)
+            let isFinal = p >= 1 && motion.elapsed >= motion.end
+            let frame = isFinal ? to : rectSpring.frame(at: motion.elapsed)
+            entry.history.record(frame, at: motion.elapsed)
+            let r = isFinal ? to : SpringMotion.pixelAlign(frame)
             tr?.frame(String(format: "p %.3f ", p) + Geo.short(r), ax: 0)
             writer.submit(r)
-        }, done: { [self] in
-            // 보내 둔 값이 다 들어간 뒤에 마무리
-            writer.finish { [self] in
+        }, done: { [self] completed in
+            if entry.token == token {
+                activeMotions.removeAll { $0 === entry }
+            }
+            let current = isCurrent(t.win, token)
+            if !completed && !current {
+                // 같은 창에 새 동작이 이미 시작됐으므로 추가 AX 검증 없이 즉시 정리한다.
+                tr?.end("(다른 동작에 밀림)")
+                AXWriter.releaseEnhancedOff(pid: t.pid, app: t.app)
+                return
+            }
+            // 보내 둔 값이 다 들어간 뒤 해당 PID 큐에서 마무리 검증·보정하고 AXEnhancedUserInterface를 복구한다.
+            writer.finishAndSettle(to: to, app: t.app, isCurrent: { [self] in isCurrent(t.win, token) }) { [self] in
                 tr?.end(isCurrent(t.win, token) ? "" : "(다른 동작에 밀림)")
-                enhancedRestore(t)
-                if isCurrent(t.win, token) { place(t, to, token: token) }
+                AXWriter.releaseEnhancedOff(pid: t.pid, app: t.app)
+                if isCurrent(t.win, token) {
+                    scheduleRetryPlace(t, to: to, token: token)
+                }
+                if activeMotions.isEmpty {
+                    onIdle?()
+                }
             }
         })
     }
 
-    /// 실제로 옮기고, 앱이 늦게 반응해서(자바 앱 첫 호출 등) 안 맞으면 잠깐 뒤 한 번 더
+    /// 즉시 배치(ms == 0) 또는 Outline 모드 마무리: 메인 스레드를 막지 않고 해당 PID 큐에서 적용한다.
     private func place(_ t: AX.Target, _ to: CGRect, token: Int) {
-        AX.withEnhancedOff(t.app) { AX.setFrame(t.win, to) }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [self] in
-            if isCurrent(t.win, token), let f = AX.frame(t.win), !Geo.same(f, to, tol: 2) {
-                dlog("retry place, got \(f)")
-                AX.withEnhancedOff(t.app) { AX.setFrame(t.win, to) }
-            }
-        }
+        AXWriter.placeAsync(pid: t.pid, win: t.win, app: t.app, to: to) { [self] in isCurrent(t.win, token) }
+        scheduleRetryPlace(t, to: to, token: token)
+        if activeMotions.isEmpty { onIdle?() }
+    }
+
+    /// 앱이 늦게 반응해서(자바 앱 첫 호출 등) 안 맞으면 0.12초 뒤 해당 PID 큐에서 한 번 더 맞춘다.
+    private func scheduleRetryPlace(_ t: AX.Target, to: CGRect, token: Int) {
+        AXWriter.verifyAndRetry(pid: t.pid, win: t.win, app: t.app, to: to, after: 0.12) { [self] in isCurrent(t.win, token) }
     }
 }
 
@@ -235,10 +379,10 @@ final class Outline {
     func slide(from: CGRect, to: CGRect, then done: @escaping () -> Void) {
         generation += 1; let gen = generation
         panel.alphaValue = 1
-        panel.setFrame(Geo.toCocoa(from), display: true)
+        panel.setFrame(Geo.toCocoa(from), display: false)
         panel.orderFrontRegardless()
-        motion.run(step: { [self] p in
-            panel.setFrame(Geo.toCocoa(SpringMotion.lerpPixel(from, to, p)), display: true)
+        motion.run(screen: Geo.screen(for: from), step: { [self] p in
+            panel.setFrame(Geo.toCocoa(SpringMotion.lerpPixel(from, to, p)), display: false)
         }, done: { [self] in
             done()
             guard gen == generation else { return }
@@ -249,51 +393,184 @@ final class Outline {
 }
 
 /// 움직이는 동안 창에 위치·크기를 보내는 일을 메인 스레드 밖에서 함.
-/// 앱마다 처리 속도가 달라서(IntelliJ 는 크기 변경 한 번에 약 7ms, 120Hz 한 프레임은 8.3ms) 메인 스레드에서 매 프레임 기다리면
-/// 프레임 간격이 3ms·20ms 로 들쭉날쭉해져 부들거림. → 프레임 시계는 그대로 두고, 앱이 받을 수 있을 때 가장 최신 값만 보냄.
+/// PID별 직렬 큐로 격리해 느린 앱(Chrome·IntelliJ)이 다른 빠른 앱의 움직임을 막지 않게 하고,
+/// isBusy 신호로 백프레셔 중 비정렬 쓰기를 방지한다.
 final class AXWriter {
-    private static let queue = DispatchQueue(label: "tangram.axwriter", qos: .userInteractive)
+    private final class PIDSlot {
+        let queue: DispatchQueue
+        // 아래 두 필드는 이 slot.queue 전용(단일 스레드 접근)
+        var enhancedCount = 0
+        var enhancedWasOn = false
+        init(pid: pid_t) {
+            queue = DispatchQueue(label: "tangram.axwriter.\(pid)", qos: .userInteractive)
+        }
+    }
+
+    private static let slotsLock = NSLock()
+    private static var slots: [pid_t: PIDSlot] = [:]
+    /// .parallel 쓰기 시 서로 다른 앱의 동시 애니메이션이 서로 막지 않도록 동시 보조 큐 사용.
+    private static let posQueue = DispatchQueue(label: "tangram.axwriter.pos", qos: .userInteractive, attributes: .concurrent)
+
+    private static func slot(for pid: pid_t) -> PIDSlot {
+        slotsLock.lock(); defer { slotsLock.unlock() }
+        if let existing = slots[pid] { return existing }
+        if slots.count >= 32 {
+            // 종료된 프로세스 슬롯만 정리해 메모리를 일정하게 유지한다.
+            slots = slots.filter { key, _ in kill(key, 0) == 0 || errno != ESRCH }
+        }
+        let created = PIDSlot(pid: pid)
+        slots[pid] = created
+        return created
+    }
+
+    static func acquireEnhancedOff(pid: pid_t, app: AXUIElement) {
+        let s = slot(for: pid)
+        s.queue.async {
+            if s.enhancedCount > 0 { s.enhancedCount += 1; return }
+            let on = AX.attr(app, "AXEnhancedUserInterface") as? Bool ?? false
+            if on { AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanFalse) }
+            s.enhancedCount = 1
+            s.enhancedWasOn = on
+        }
+    }
+
+    static func releaseEnhancedOff(pid: pid_t, app: AXUIElement) {
+        let s = slot(for: pid)
+        s.queue.async {
+            guard s.enhancedCount > 0 else { return }
+            s.enhancedCount -= 1
+            guard s.enhancedCount == 0 else { return }
+            if s.enhancedWasOn {
+                AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+                s.enhancedWasOn = false
+            }
+        }
+    }
+
+    static func placeAsync(pid: pid_t, win: AXUIElement, app: AXUIElement, to: CGRect, isCurrent: @escaping () -> Bool) {
+        slot(for: pid).queue.async {
+            guard isCurrent() else { return }
+            AX.setTimeout(win, AX.lookupTimeout)
+            AX.withEnhancedOff(app) { AX.setFrame(win, to) }
+        }
+    }
+
+    static func verifyAndRetry(pid: pid_t, win: AXUIElement, app: AXUIElement, to: CGRect, after delay: Double, isCurrent: @escaping () -> Bool) {
+        slot(for: pid).queue.asyncAfter(deadline: .now() + delay) {
+            guard isCurrent() else { return }
+            AX.setTimeout(win, AX.lookupTimeout)
+            guard let frame = AX.frame(win), !Geo.same(frame, to, tol: 2) else { return }
+            dlog("retry place, got \(frame)")
+            AX.withEnhancedOff(app) { AX.setFrame(win, to) }
+        }
+    }
+
+    private let pidSlot: PIDSlot
     private let lock = NSLock()
     private var pending: CGRect?
     private var busy = false
+    private var cancelled = false
     private var last: CGRect
     private let win: AXUIElement
     private let resize: Bool
+    private let alignWrites: Bool
+    var timing: WriteTiming?
     var trace: Tracer.Session?
+    private let bounds: CGRect?
 
-    init(win: AXUIElement, from: CGRect, resize: Bool) { self.win = win; self.last = from; self.resize = resize }
+    /// 현재 AX 쓰기가 진행 중이면 true. FrameClock 백프레셔 건너뛰기에 사용한다.
+    var isBusy: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return busy
+    }
+
+    init(pid: pid_t, win: AXUIElement, from: CGRect, resize: Bool, bounds: CGRect?, alignWrites: Bool) {
+        self.pidSlot = Self.slot(for: pid)
+        self.win = win
+        self.last = from
+        self.resize = resize
+        self.bounds = bounds
+        self.alignWrites = alignWrites
+    }
 
     func submit(_ r: CGRect) {
         lock.lock()
+        guard !cancelled else { lock.unlock(); return }
         pending = r
         let start = !busy
         if start { busy = true }
         lock.unlock()
-        if start { AXWriter.queue.async { self.drain() } }
+        if start { pidSlot.queue.async { self.drain() } }
+    }
+
+    /// 연속 입력으로 이 writer가 대체될 때 아직 안 보낸 대기 프레임을 즉시 버린다.
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        pending = nil
+        lock.unlock()
     }
 
     private func drain() {
         while true {
             lock.lock()
+            if cancelled { pending = nil; busy = false; lock.unlock(); return }
             guard let r = pending else { busy = false; lock.unlock(); return }
             pending = nil
             lock.unlock()
             if r == last { continue }
+            let move = r.origin != last.origin
+            let size = resize && r.size != last.size
             let ms = Tracer.ms {
-                if resize {
-                    // 줄어드는 중엔 크기 먼저, 커지는 중엔 위치 먼저 (화면 끝에서 잘리지 않게)
-                    if r.width * r.height < last.width * last.height { AX.setSize(win, r.size); AX.setPos(win, r.origin) }
-                    else { AX.setPos(win, r.origin); AX.setSize(win, r.size) }
-                } else { AX.setPos(win, r.origin) }
+                guard move else {
+                    if size { AX.setSize(win, r.size) }
+                    return
+                }
+                guard size else { AX.setPos(win, r.origin); return }
+                switch FrameOrder.plan(from: last, to: r, bounds: bounds, allowParallel: alignWrites) {
+                case .parallel:
+                    // 어느 쪽이 먼저 적용돼도 화면 안에 남을 때만 보조 큐로 동시에 보낸다.
+                    // 두 요청 모두 끝나야 다음 프레임을 쓰거나 마무리를 실행한다.
+                    let group = DispatchGroup()
+                    AXWriter.posQueue.async(group: group) { [win] in
+                        AX.setPos(win, r.origin)
+                    }
+                    AX.setSize(win, r.size)
+                    group.wait()
+                case .moveFirst:
+                    AX.setPos(win, r.origin)
+                    AX.setSize(win, r.size)
+                case .resizeFirst:
+                    AX.setSize(win, r.size)
+                    AX.setPos(win, r.origin)
+                case .via(let point):
+                    AX.setPos(win, point)
+                    AX.setSize(win, r.size)
+                    AX.setPos(win, r.origin)
+                }
             }
             if let tr = trace { DispatchQueue.main.async { tr.note(String(format: "  앱에 씀 %5.1fms ", ms) + Geo.short(r) + (ms > 8 ? "  ← 느림" : "")) } }
+            let significantResize = abs(r.width - last.width) >= 16 || abs(r.height - last.height) >= 16
+            if size && (significantResize || ms >= 6) {
+                if alignWrites && move { timing?.record(seconds: ms / 1000) }
+                else if !alignWrites { timing?.record(seconds: ms / 1000) }
+            }
             last = r
         }
     }
 
-    /// 지금까지 보낸 값이 다 처리된 뒤 메인 스레드에서 done
-    func finish(_ done: @escaping () -> Void) {
-        AXWriter.queue.async { DispatchQueue.main.async(execute: done) }
+    /// 지금까지 보낸 값이 다 처리된 뒤 목표 좌표 일치 여부를 해당 PID 큐에서 확인하고, 어긋나면 바로 맞춘다.
+    func finishAndSettle(to: CGRect, app: AXUIElement, isCurrent: @escaping () -> Bool, done: @escaping () -> Void) {
+        pidSlot.queue.async { [win] in
+            if isCurrent() {
+                AX.setTimeout(win, AX.lookupTimeout)
+                let applied = AX.frame(win)
+                if applied != to {
+                    AX.setFrame(win, to)
+                }
+            }
+            DispatchQueue.main.async(execute: done)
+        }
     }
 }
 
@@ -307,6 +584,7 @@ extension Tiler {
     static let dragMotionShared = SpringMotion()
 
     func startDragRestore() {
+        observeAppTermination()
         NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp]) { [weak self] e in
             guard let self, Prefs.restoreOnDrag else { return }
             switch e.type {
@@ -319,9 +597,10 @@ extension Tiler {
         }
     }
 
-    /// 누른 자리가 Tangram 이 배치해 둔 창(맨 앞)인지 확인하고 후보로 잡아 둠. AX 는 거의 안 씀(앱 방해 없음)
+    /// 누른 자리가 Tangram 이 배치해 둔 창(맨 앞)인지 확인하고 후보로 잡아 둠. 캐시된 wid로 AX 호출을 최소화한다.
     private func dragBegan() {
         dragCandidate = nil
+        lastDragCheck = 0   // 첫 끌기 이벤트는 지연 없이 즉시 검사
         let m = Geo.mouseAX()
         guard saved.contains(where: { $0.tiled.insetBy(dx: -2, dy: -2).contains(m) }) else { return }
         // 누른 자리의 맨 앞 일반 창
@@ -332,18 +611,21 @@ extension Tiler {
               }),
               let bd = top[kCGWindowBounds as String] as? NSDictionary, let f = CGRect(dictionaryRepresentation: bd),
               let n = top[kCGWindowNumber as String] as? Int else { return }
-        // 기억해 둔 창 중 그 창(창 번호가 같은 것). 같은 앱 창 두 개가 같은 자리에 있어도 엉뚱한 창을 줄이지 않게
-        guard let i = saved.lastIndex(where: { AX.windowNumber($0.win) == CGWindowID(n) }),
-              Geo.same(f, saved[i].tiled, tol: 24) else { return }   // 아직 배치한 자리 그대로일 때만
-        dragCandidate = (saved[i].win, CGWindowID(n), f, saved[i].frame)
+        let targetWID = CGWindowID(n)
+        // 캐시된 wid를 우선 비교하고, 없을 때만 AX.windowNumber 폴백
+        let idx = saved.lastIndex(where: { $0.wid == targetWID })
+            ?? saved.lastIndex(where: { $0.wid == nil && AX.windowNumber($0.win) == targetWID })
+        guard let i = idx, Geo.same(f, saved[i].tiled, tol: 24) else { return }   // 아직 배치한 자리 그대로일 때만
+        saved[i].wid = targetWID
+        dragCandidate = (saved[i].win, targetWID, f, saved[i].frame)
     }
 
     /// 끄는 중: 크기는 그대로인데 위치가 움직이기 시작하면(= 창 옮기기, 가장자리로 크기 조절이 아님) 바로 원래 크기로 줄이기 시작
     private func dragMoved() {
         guard let c = dragCandidate else { return }
-        // 배치한 창 안에서 글자를 고르는 등 끌기 이벤트가 많을 때 창 목록을 매번 읽지 않게 30ms 에 한 번만
+        // 첫 끌기는 즉시 확인하고, 이후 아직 안 움직였을 때만 12ms 간격으로 쓰로틀한다.
         let now = CACurrentMediaTime()
-        if now - lastDragCheck < 0.03 { return }
+        if lastDragCheck > 0, now - lastDragCheck < 0.012 { return }
         lastDragCheck = now
         guard let f = WS.frame(c.wid) else { return }
         let moved = abs(f.minX - c.start.minX) > 2 || abs(f.minY - c.start.minY) > 2
@@ -356,6 +638,8 @@ extension Tiler {
         var pid: pid_t = 0
         AXUIElementGetPid(c.win, &pid)
         let app = AXUIElementCreateApplication(pid)
+        AX.setTimeout(c.win, AX.liveTimeout)
+        AX.setTimeout(app, AX.lookupTimeout)
         let from = f.size, to = c.original.size
         let grabX = m.x - f.minX, grabY = m.y - f.minY           // 창 왼쪽 위에서 커서까지 (제목 막대에서 잡은 자리)
         restoreTarget = (c.win, c.wid, to)
@@ -363,19 +647,21 @@ extension Tiler {
         let tr = Tracer.session(String(format: "끌기 복원 %@ %.0fx%.0f → %.0fx%.0f 잡은 자리 %.0f,%.0f",
                                        NSRunningApplication(processIdentifier: pid)?.localizedName ?? "?", from.width, from.height, to.width, to.height, grabX, grabY))
         dragTrace = tr
-        let writer = DragWriter(win: c.win, wid: c.wid, from: from, grabX: grabX, grabY: grabY, trace: tr)
+        let timing = self.timing(for: pid)
+        let sizeTiming = self.sizeTiming(for: pid)
+        let writer = DragWriter(win: c.win, wid: c.wid, from: from, grabX: grabX, grabY: grabY, timing: timing, sizeTiming: sizeTiming, trace: tr)
         dragWriter = writer
 
         if Prefs.animMs <= 0 { writer.submit(to); return }
-        let enhanced = AX.attr(app, "AXEnhancedUserInterface") as? Bool ?? false
-        if enhanced { AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanFalse) }
-        Tiler.dragMotionShared.run(step: { p in
+        writer.setEnhancedOff(app)
+        // 끌기 복원은 크기(AX.setSize) 단독 쓰기라 위상 지연(alignWrites) 없이 paceWrites로
+        // vsync 앵커링·백프레셔·무거운 앱 stride 분주만 적용한다.
+        Tiler.dragMotionShared.run(screen: Geo.screen(for: f), paceWrites: true, timing: sizeTiming, isBusy: { writer.isBusy }, step: { p in
             let k = CGFloat(p)
             writer.submit(CGSize(width: (from.width + (to.width - from.width) * k).rounded(),
                                  height: (from.height + (to.height - from.height) * k).rounded()))
         }, done: { [self] in
-            writer.finish { [self] in
-                if enhanced { AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue) }
+            writer.finish(restoreEnhanced: app) { [self] in
                 dragTrace?.note("스프링 끝")
             }
         })
@@ -397,7 +683,7 @@ extension Tiler {
             dlog("release fix \(n) got \(f.size)")
             tr?.note("크기 다시 맞춤 \(n): " + Geo.short(f))
             if n >= 3 { tr?.end("(크기 못 맞춤)") }
-            AX.setSize(r.win, r.size)
+            DragWriter.setSizeAsync(r.win, r.size)
             if n < 3 { DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { fix(n + 1) } }
         }
         // 스프링이 아직 도는 중이면 끝난 뒤 확인
@@ -414,17 +700,33 @@ final class DragWriter {
     private var busy = false
     private var last: CGSize
     private var _released = false
+    private var enhancedWasOn = false
     /// 손을 뗐으면 위치는 더 안 씀 (남은 프레임 동안 창이 커서를 따라가지 않게). 크기는 끝까지 씀
     var released: Bool { get { lock.lock(); defer { lock.unlock() }; return _released } set { lock.lock(); _released = newValue; lock.unlock() } }
     /// 마지막으로 앱에 쓴 크기 (손 뗌 보정이 "우리가 쓴 값 그대로인지" 볼 때)
     var lastWritten: CGSize { lock.lock(); defer { lock.unlock() }; return last }
+    var isBusy: Bool { lock.lock(); defer { lock.unlock() }; return busy }
     private let win: AXUIElement, wid: CGWindowID
     private let grabX: CGFloat, grabY: CGFloat
+    private let timing: WriteTiming?
+    private let sizeTiming: WriteTiming?
     private let trace: Tracer.Session?
     static let margin: CGFloat = 40       // 커서가 창 오른쪽 끝에서 이만큼은 안쪽에 있게
 
-    init(win: AXUIElement, wid: CGWindowID, from: CGSize, grabX: CGFloat, grabY: CGFloat, trace: Tracer.Session?) {
-        self.win = win; self.wid = wid; last = from; self.grabX = grabX; self.grabY = grabY; self.trace = trace
+    init(win: AXUIElement, wid: CGWindowID, from: CGSize, grabX: CGFloat, grabY: CGFloat, timing: WriteTiming?, sizeTiming: WriteTiming? = nil, trace: Tracer.Session?) {
+        self.win = win; self.wid = wid; last = from; self.grabX = grabX; self.grabY = grabY; self.timing = timing; self.sizeTiming = sizeTiming; self.trace = trace
+    }
+
+    func setEnhancedOff(_ app: AXUIElement) {
+        DragWriter.queue.async {
+            let on = AX.attr(app, "AXEnhancedUserInterface") as? Bool ?? false
+            self.enhancedWasOn = on
+            if on { AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanFalse) }
+        }
+    }
+
+    static func setSizeAsync(_ win: AXUIElement, _ s: CGSize) {
+        queue.async { AX.setSize(win, s) }
     }
 
     func submit(_ s: CGSize) {
@@ -448,15 +750,32 @@ final class DragWriter {
                     AX.setSize(win, s); AX.setPos(win, p); moved = p
                 } else { AX.setSize(win, s) }
             }
+            let significantResize = abs(s.width - last.width) >= 16 || abs(s.height - last.height) >= 16
+            if moved != nil {
+                if significantResize || ms >= 6 { timing?.record(seconds: ms / 1000) }
+            } else if significantResize || ms >= 6 {
+                sizeTiming?.record(seconds: ms / 1000)
+            }
             lock.lock(); last = s; lock.unlock()
             if let tr = trace {
-                let m = CGEvent(source: nil)?.location ?? .zero, f = WS.frame(wid) ?? .zero
-                let what = String(format: "크기 %.0fx%.0f%@ 실제 %@ 커서-창 %.0f,%.0f", s.width, s.height,
-                                  moved.map { String(format: " 위치 %.0f,%.0f", $0.x, $0.y) } ?? "", Geo.short(f), m.x - f.minX, m.y - f.minY)
-                DispatchQueue.main.async { tr.frame(what, ax: ms) }
+                let m = CGEvent(source: nil)?.location ?? .zero
+                DispatchQueue.main.async { [wid] in
+                    let f = WS.frame(wid) ?? .zero
+                    let what = String(format: "크기 %.0fx%.0f%@ 실제 %@ 커서-창 %.0f,%.0f", s.width, s.height,
+                                      moved.map { String(format: " 위치 %.0f,%.0f", $0.x, $0.y) } ?? "", Geo.short(f), m.x - f.minX, m.y - f.minY)
+                    tr.frame(what, ax: ms)
+                }
             }
         }
     }
 
-    func finish(_ done: @escaping () -> Void) { DragWriter.queue.async { DispatchQueue.main.async(execute: done) } }
+    func finish(restoreEnhanced app: AXUIElement, _ done: @escaping () -> Void) {
+        DragWriter.queue.async {
+            if self.enhancedWasOn {
+                AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+                self.enhancedWasOn = false
+            }
+            DispatchQueue.main.async(execute: done)
+        }
+    }
 }
